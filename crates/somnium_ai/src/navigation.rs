@@ -500,6 +500,60 @@ struct Edge {
     cost: f32,
     link: Option<(u64, Vec3, Vec3)>,
 }
+/// `NavWorld::path`'s working memory, kept from call to call (19 Nov 2026).
+///
+/// Each call used to make and fill two arrays the size of the whole level before it looked at one cell: the cost to
+/// reach each cell, and the way back (a whole `Edge` copied per cell). On TSF's Town, 166,000 cells, that was 16 MB
+/// written per call, so a plan across a room paid for the whole town, and a hunt that asks for a few dozen ways in
+/// one step (its tries for somewhere to walk to) stopped the game. Here a cell's entries count only when its mark is
+/// this call's, so nothing is cleared, and the way back is a cell and the number of its edge.
+#[derive(Default)]
+struct PathScratch {
+    call: u32,
+    mark: Vec<u32>,
+    /// The call a cell was taken on from in: once, see `PATH_LEAN`.
+    done: Vec<u32>,
+    best: Vec<f32>,
+    /// The cell come from, and which of its edges led here.
+    previous: Vec<(u32, u32)>,
+    open: BinaryHeap<Open>,
+}
+thread_local! {
+    static PATH_SCRATCH: std::cell::RefCell<PathScratch> = std::cell::RefCell::new(PathScratch::default());
+}
+
+/// How far `path` leans toward its goal: the weight on the straight distance still to go.
+///
+/// The cells are a grid of small squares joined edge to edge, so a way across the grain costs up to the square root
+/// of two times the straight distance. With the straight distance taken as it is, every cell in the rectangle
+/// between start and goal looks as if it might be on a cheaper way and the search visits all of them: a way across
+/// TSF's Town took 9 ms and its fixed step has 16.7 (19 Nov 2026). Weighted by that square root of two the estimate
+/// is exact along the diagonal, the search runs toward the goal and opens out only round what is in its way. The way
+/// found may be up to that much longer by the cells' own measure, which the funnel straightens afterwards anyway.
+///
+/// A weighted estimate can find a cheaper way to a cell after it has been taken on from. Each cell is taken on from
+/// once all the same (the bound on the way's length holds without going back): going back, on the Forest's slopes
+/// where every cell's cost differs a little, one search took 2.5 s (measured the same day, before this line).
+const PATH_LEAN: f32 = std::f32::consts::SQRT_2;
+
+thread_local! {
+    static PATH_SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Ways this thread has searched: every `NavWorld::path` call that got as far as searching (its ends on the mesh
+/// and in one piece). For a game's tests and timing runs to show how many it asks for; per thread, so tests running
+/// side by side do not count each other's.
+pub fn path_searches() -> u64 {
+    PATH_SEARCHES.with(std::cell::Cell::get)
+}
+
+/// The lean in use: `SOMNIUM_PATH_LEAN` (1 is the plain search, as it was) for comparing the two, else `PATH_LEAN`.
+fn path_lean() -> f32 {
+    static LEAN: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        std::env::var("SOMNIUM_PATH_LEAN").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| (1.0..=4.0).contains(v)).unwrap_or(PATH_LEAN)
+    });
+    *LEAN
+}
+
 #[derive(Default)]
 pub struct NavWorld {
     tiles: BTreeMap<CellId, NavTile>,
@@ -507,6 +561,12 @@ pub struct NavWorld {
     polygons: Vec<NavPolygon>,
     adjacency: Vec<Vec<Edge>>,
     revision: u64,
+    /// Each tile's cells in `polygons` with their XZ extent, so `nearest_index` reads only the tiles in reach.
+    spans: Vec<([f32; 2], [f32; 2], std::ops::Range<usize>)>,
+    /// Which connected piece each cell is in, links joined both ways: `path` refuses a goal in another piece at once.
+    piece: Vec<u32>,
+    /// Each cell's centre: `path` reads one per edge it weighs.
+    centers: Vec<Vec3>,
 }
 impl NavWorld {
     pub fn revision(&self) -> u64 {
@@ -520,6 +580,13 @@ impl NavWorld {
     }
     pub fn install(&mut self, tile: NavTile) {
         self.tiles.insert(tile.cell, tile);
+        self.rebuild();
+    }
+    /// Many tiles, the graph built once (`install` rebuilds it for each tile).
+    pub fn install_all(&mut self, tiles: impl IntoIterator<Item = NavTile>) {
+        for tile in tiles {
+            self.tiles.insert(tile.cell, tile);
+        }
         self.rebuild();
     }
     pub fn unload(&mut self, cell: CellId) -> bool {
@@ -572,10 +639,17 @@ impl NavWorld {
         if !point.is_finite() || !max_distance.is_finite() || max_distance < 0.0 {
             return None;
         }
-        self.polygons
+        // Only the tiles whose extent comes within reach; in index order, so ties resolve as they did over every cell.
+        self.spans
             .iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.closest(point)))
+            .filter(|(lo, hi, _)| {
+                point.x >= lo[0] - max_distance
+                    && point.x <= hi[0] + max_distance
+                    && point.z >= lo[1] - max_distance
+                    && point.z <= hi[1] + max_distance
+            })
+            .flat_map(|(_, _, cells)| cells.clone())
+            .map(|i| (i, self.polygons[i].closest(point)))
             .filter(|(_, p)| p.distance(point) <= max_distance)
             .min_by(|a, b| {
                 a.1.distance_squared(point)
@@ -588,15 +662,23 @@ impl NavWorld {
     fn rebuild(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.polygons.clear();
+        self.spans.clear();
         let mut steps = Vec::new();
         for tile in self.tiles.values() {
             steps.extend(std::iter::repeat_n(
                 tile.settings.max_step,
                 tile.polygons.len(),
             ));
+            let first = self.polygons.len();
             self.polygons.extend(tile.polygons.iter().cloned());
+            let (lo, hi) = tile.polygons.iter().flat_map(|p| p.vertices.iter()).fold(
+                ([f32::MAX; 2], [f32::MIN; 2]),
+                |(lo, hi), v| ([lo[0].min(v[0]), lo[1].min(v[2])], [hi[0].max(v[0]), hi[1].max(v[2])]),
+            );
+            self.spans.push((lo, hi, first..self.polygons.len()));
         }
         self.adjacency = vec![Vec::new(); self.polygons.len()];
+        self.centers = self.polygons.iter().map(NavPolygon::center).collect();
         // Bucket coplanar XZ edges independently of height to stitch stacked
         // floors only when their step-height policy allows it.
         type EdgeKey = (i64, i64, i64, i64);
@@ -659,45 +741,96 @@ impl NavWorld {
                 }
             }
         }
+        // Which connected piece each cell is in (links joined both ways): a goal in another piece is refused at once.
+        // The Town's school floors are pieces of their own, and each plan there searched the Entity's whole piece.
+        let mut up: Vec<usize> = (0..self.polygons.len()).collect();
+        fn root(up: &mut [usize], mut i: usize) -> usize {
+            while up[i] != i {
+                up[i] = up[up[i]];
+                i = up[i];
+            }
+            i
+        }
+        for i in 0..self.adjacency.len() {
+            for k in 0..self.adjacency[i].len() {
+                let to = self.adjacency[i][k].to;
+                let (a, b) = (root(&mut up, i), root(&mut up, to));
+                up[a] = b;
+            }
+        }
+        self.piece = (0..up.len()).map(|i| root(&mut up, i) as u32).collect();
     }
     pub fn path(&self, start: Vec3, goal: Vec3, snap_distance: f32) -> Option<NavPath> {
         let (source, start) = self.nearest_index(start, snap_distance)?;
         let (target, goal) = self.nearest_index(goal, snap_distance)?;
-        let mut best = vec![f32::INFINITY; self.polygons.len()];
-        let mut previous = vec![None; self.polygons.len()];
-        let mut open = BinaryHeap::new();
-        best[source] = 0.0;
-        open.push(Open {
-            node: source,
-            score: 0.0,
-        });
-        let target_center = self.polygons[target].center();
-        while let Some(Open { node, .. }) = open.pop() {
-            if node == target {
-                break;
-            }
-            for &edge in &self.adjacency[node] {
-                let cost = best[node] + edge.cost;
-                if cost < best[edge.to] {
-                    best[edge.to] = cost;
-                    previous[edge.to] = Some((node, edge));
-                    open.push(Open {
-                        node: edge.to,
-                        score: cost + self.polygons[edge.to].center().distance(target_center),
-                    });
-                }
-            }
-        }
-        if !best[target].is_finite() {
+        if self.piece.get(source) != self.piece.get(target) {
             return None;
         }
-        let mut corridor = Vec::new();
-        let mut cursor = target;
-        while cursor != source {
-            let (from, edge) = previous[cursor]?;
-            corridor.push((from, edge));
-            cursor = from;
-        }
+        PATH_SEARCHES.with(|count| count.set(count.get() + 1));
+        let mut corridor = PATH_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let s = &mut *scratch;
+            let cells = self.polygons.len();
+            if s.mark.len() != cells {
+                s.mark.clear();
+                s.mark.resize(cells, 0);
+                s.done.clear();
+                s.done.resize(cells, 0);
+                s.best.resize(cells, 0.0);
+                s.previous.resize(cells, (0, 0));
+                s.call = 0;
+            }
+            s.call = s.call.wrapping_add(1);
+            if s.call == 0 {
+                s.mark.fill(0);
+                s.done.fill(0);
+                s.call = 1;
+            }
+            let call = s.call;
+            s.open.clear();
+            s.mark[source] = call;
+            s.best[source] = 0.0;
+            s.open.push(Open {
+                node: source,
+                score: 0.0,
+            });
+            let target_center = self.centers[target];
+            let lean = path_lean();
+            while let Some(Open { node, .. }) = s.open.pop() {
+                if node == target {
+                    break;
+                }
+                // An entry left behind by a cheaper way to the same cell: that way has already been taken on from.
+                if s.done[node] == call {
+                    continue;
+                }
+                s.done[node] = call;
+                let here = s.best[node];
+                for (which, edge) in self.adjacency[node].iter().enumerate() {
+                    let cost = here + edge.cost;
+                    if s.done[edge.to] != call && (s.mark[edge.to] != call || cost < s.best[edge.to]) {
+                        s.mark[edge.to] = call;
+                        s.best[edge.to] = cost;
+                        s.previous[edge.to] = (node as u32, which as u32);
+                        s.open.push(Open {
+                            node: edge.to,
+                            score: cost + self.centers[edge.to].distance(target_center) * lean,
+                        });
+                    }
+                }
+            }
+            if s.mark[target] != call {
+                return None;
+            }
+            let mut corridor = Vec::new();
+            let mut cursor = target;
+            while cursor != source {
+                let (from, which) = s.previous[cursor];
+                corridor.push((from as usize, self.adjacency[from as usize][which as usize]));
+                cursor = from as usize;
+            }
+            Some(corridor)
+        })?;
         corridor.reverse();
         let mut points = vec![start];
         let mut portals = Vec::new();
@@ -743,10 +876,10 @@ impl NavWorld {
         // Clip the line against convex polygons, then traverse only actual
         // adjacency. Zero-length intervals are retained: crossing a grid
         // corner visits a side polygon at one instant before the diagonal.
-        let intervals: Vec<_> = self
-            .polygons
-            .iter()
-            .map(|p| {
+        // Each cell's stretch of the line, worked out only for the cells the walk reaches: every cell's, on every call,
+        // was the hunt's cost each tick on the Town's 166,000 cells (12 Nov).
+        let interval = |i: usize| -> Option<(f32, f32)> {
+                let p = &self.polygons[i];
                 let mut low = 0.0_f32;
                 let mut high = 1.0_f32;
                 let a = Vec3::from(p.vertices[0]);
@@ -771,13 +904,12 @@ impl NavWorld {
                     }
                 }
                 Some((low, high))
-            })
-            .collect();
+        };
         let mut queue = VecDeque::from([source]);
         let mut visited = BTreeSet::from([source]);
         let mut furthest = 0.0_f32;
         while let Some(i) = queue.pop_front() {
-            let Some((low, high)) = intervals[i] else {
+            let Some((low, high)) = interval(i) else {
                 continue;
             };
             furthest = furthest.max(high);
@@ -788,7 +920,7 @@ impl NavWorld {
                 if edge.link.is_some() || visited.contains(&edge.to) {
                     continue;
                 }
-                if intervals[edge.to].is_some_and(|(a, b)| a <= high + EPS && b >= low - EPS) {
+                if interval(edge.to).is_some_and(|(a, b)| a <= high + EPS && b >= low - EPS) {
                     visited.insert(edge.to);
                     queue.push_back(edge.to);
                 }
