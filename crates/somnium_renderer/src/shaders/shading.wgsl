@@ -3436,8 +3436,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             ambient += vol_sample.rgb * surface.albedo * kd * lighting_extra.y * surface.occlusion;
         }
         // SDF owns volume alpha; the world cache writes occupancy there, so
-        // the two cannot run as one field. Cache-on skips the cone-trace.
-        if (extra_flags & 8u) != 0u && (extra_flags & 1u) == 0u {
+        // the two cannot run as one field. Cache-on skips the cone-trace, and
+        // so do DDGI probes (bit 16): lighting_extra.zw then hold the probe grid,
+        // and the march read the SDF at sixteen times the distance (12 Nov).
+        if (extra_flags & 8u) != 0u && (extra_flags & 17u) == 0u {
             // March in cell units: a 0.15 m first step saturates against 2 m
             // voxels and the cone never occludes. Start inside the first cell
             // so a cube on the ground actually darkens the terrain around it.
