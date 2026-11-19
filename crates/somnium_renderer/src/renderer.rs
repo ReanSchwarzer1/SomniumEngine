@@ -2376,6 +2376,13 @@ impl SomniumRenderer {
             self.texture_upload_stats.uncompressed += 1;
             build_mip_chain(&tex.data, tex.width, tex.height)
         };
+        // A small card's limit (quality::texture_side_limit) leaves out the top levels; the cache keeps the whole chain.
+        let first = crate::quality::first_kept_level(
+            levels.iter().map(|(w, h, _)| (*w, *h)),
+            crate::quality::texture_side_limit(),
+            compressed,
+        );
+        let levels = &levels[first..];
         let format = match (compressed, colour) {
             (true, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
             (true, false) => wgpu::TextureFormat::Bc7RgbaUnorm,
@@ -2384,7 +2391,7 @@ impl SomniumRenderer {
         };
         let wgpu_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(if compressed { "Scene Texture (BC7)" } else { "Scene Texture" }),
-            size: wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: levels[0].0, height: levels[0].1, depth_or_array_layers: 1 },
             mip_level_count: levels.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -5747,7 +5754,16 @@ impl SomniumRenderer {
             // frame behind its character cannot be seen.
             self.rt_pose_tick = self.rt_pose_tick.wrapping_add(1);
             let repose = self.rt_pose_tick % 2 == 0;
-            for cmd in &self.draw_queue {
+            // Characters join the traced scene only while something traces it. At Medium and Low nothing does, yet each
+            // moving one rebuilt its bottom level and the top level every frame (a flashback's people, 12 Nov).
+            use crate::pass::lighting_extra::{FLAG_CACHE, FLAG_SPECULAR};
+            let traced = self.restir_pass.enabled
+                || self.restir_gi_pass.enabled
+                || self.path_tracer_pass.enabled
+                || self.path_tracer_pass.reflections
+                || self.water_reflection_pass.enabled
+                || self.lighting_extra_pass.flags & (FLAG_CACHE | FLAG_SPECULAR) != 0;
+            for cmd in self.draw_queue.iter().filter(|_| traced) {
                 let Some(&count) = posed.get(&cmd.vertex_offset) else { continue };
                 if self.first_person_casters.contains(&(cmd.vertex_offset, cmd.index_offset)) {
                     continue;
@@ -7779,8 +7795,10 @@ fn mix_caster_kind(hash: &mut u64, command: &DrawCommand, kind: CasterKind, casc
         Some(extent) if step > 0.0 && step.is_finite() => mix_shadow_caster_moved(hash, command, step, extent),
         _ => mix_shadow_caster_revision(hash, command),
     }
-    if let Some(frame) = kind.posed {
-        *hash = hash.wrapping_add(frame.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(command.vertex_offset));
+    // A pose redraws the nearest cascade every frame and the next every second frame; further out only the caster's
+    // movement (above) redraws one. A flashback's people and the Entity kept all four redrawing every frame (12 Nov).
+    if let Some(frame) = kind.posed.filter(|_| cascade < 2) {
+        *hash = hash.wrapping_add((frame >> cascade).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(command.vertex_offset));
     }
 }
 

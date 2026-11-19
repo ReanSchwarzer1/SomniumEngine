@@ -13,7 +13,7 @@
 //! Interface) during its `Init` phase.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tracing::{info, warn};
 use winit::window::Window;
 
@@ -27,9 +27,61 @@ pub fn set_gpu_errors_fatal(fatal: bool) {
     GPU_ERRORS_FATAL.store(fatal, Ordering::Relaxed);
 }
 
-/// The GPU as a crash report needs it: name, backend, driver and its version.
-fn gpu_label(info: &wgpu::AdapterInfo) -> String {
-    format!("{} ({:?}, {} {})", info.name, info.backend, info.driver, info.driver_info)
+/// What a game does, once, when the GPU first runs out of memory, before the error is handled as above (TSF lowers its
+/// graphics and starts again: a playtester's 8 GB card ran out on the title, 8 Nov 2026). If it returns, the error
+/// goes on as before.
+static GPU_OUT_OF_MEMORY: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+static GPU_OUT_OF_MEMORY_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// See [`GPU_OUT_OF_MEMORY`]. The first hook set stays; it runs on whichever thread was creating the resource.
+pub fn on_gpu_out_of_memory(hook: impl Fn() + Send + Sync + 'static) {
+    let _ = GPU_OUT_OF_MEMORY.set(Box::new(hook));
+}
+
+/// The share of the system's video memory budget, in percent, past which making a resource fails as out of memory
+/// rather than spilling into system memory (wgpu's `MemoryBudgetThresholds`); 0 leaves it unchecked, as before. Over
+/// budget the card swaps and the game crawls (a playtester's 8 GB laptop at 5 fps in the Town, 8 Nov 2026), where an
+/// out-of-memory error reaches [`on_gpu_out_of_memory`]. Set before [`RenderContext::new`] (a player's build).
+static MEMORY_BUDGET_PERCENT: AtomicU8 = AtomicU8::new(0);
+
+/// See [`MEMORY_BUDGET_PERCENT`].
+pub fn set_memory_budget_threshold(percent: u8) {
+    MEMORY_BUDGET_PERCENT.store(percent, Ordering::Relaxed);
+}
+
+/// The GPU as a crash report needs it: name, backend, driver and its version, and its memory where known.
+fn gpu_label(info: &wgpu::AdapterInfo, memory: Option<u64>) -> String {
+    let memory = memory.map(|bytes| format!(", {:.1} GiB", bytes as f64 / f64::from(1u32 << 30))).unwrap_or_default();
+    format!("{} ({:?}, {} {}{memory})", info.name, info.backend, info.driver, info.driver_info)
+}
+
+/// The card's own memory in bytes: its largest device-local heap, as Vulkan reports it; `None` on another backend. An
+/// integrated GPU's device-local heap is system memory lent to it, so weigh the adapter's `device_type` too.
+fn adapter_video_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SOMNIUM_VIDEO_MEMORY_MIB stands in for the card's memory, to try a small card's settings on a big one.
+    if let Some(mib) = std::env::var("SOMNIUM_VIDEO_MEMORY_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Some(mib << 20);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        // SAFETY: the hal adapter is only read here and does not outlive `adapter`.
+        let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+        // SAFETY: a plain query of the physical device this instance enumerated.
+        let properties = unsafe {
+            hal.shared_instance().raw_instance().get_physical_device_memory_properties(hal.raw_physical_device())
+        };
+        properties
+            .memory_heaps_as_slice()
+            .iter()
+            .filter(|heap| heap.flags.as_raw() & 1 != 0) // VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
+            .map(|heap| heap.size)
+            .max()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = adapter;
+        None
+    }
 }
 
 /// What to do with an uncaptured GPU error the `times`th time its message is seen: `Some(line)` to log (the first
@@ -39,12 +91,19 @@ fn gpu_error_line(gpu: &str, text: &str, times: u32) -> Option<String> {
 }
 
 /// Report uncaptured GPU errors and a lost device with the GPU named.
-fn watch_gpu_errors(device: &wgpu::Device, info: &wgpu::AdapterInfo) {
-    let gpu = gpu_label(info);
+fn watch_gpu_errors(device: &wgpu::Device, info: &wgpu::AdapterInfo, memory: Option<u64>) {
+    let gpu = gpu_label(info, memory);
     let seen = std::sync::Mutex::new(std::collections::HashMap::<String, u32>::new());
     let named = gpu.clone();
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         let text = error.to_string();
+        if matches!(error, wgpu::Error::OutOfMemory { .. })
+            && let Some(hook) = GPU_OUT_OF_MEMORY.get()
+            && !GPU_OUT_OF_MEMORY_SEEN.swap(true, Ordering::Relaxed)
+        {
+            tracing::error!("GPU out of memory on {named}: {text}");
+            hook();
+        }
         if GPU_ERRORS_FATAL.load(Ordering::Relaxed) {
             panic!("GPU error on {named}: {text}");
         }
@@ -343,6 +402,10 @@ impl RenderContext {
         // Create the wgpu instance. `SOMNIUM_BACKEND` narrows the set; see
         // `requested_backends` for why that is load-bearing on NVIDIA.
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        let budget = MEMORY_BUDGET_PERCENT.load(Ordering::Relaxed);
+        if budget > 0 {
+            descriptor.memory_budget_thresholds.for_resource_creation = Some(budget);
+        }
         if let Some(backends) = requested_backends() {
             info!(?backends, "Backend selection overridden by the environment");
             descriptor.backends = backends;
@@ -377,6 +440,7 @@ impl RenderContext {
             .expect("No suitable GPU adapter found");
 
         let info = adapter.get_info();
+        let memory = adapter_video_memory(&adapter);
         info!(
             backend = ?info.backend,
             device = %info.name,
@@ -385,6 +449,7 @@ impl RenderContext {
             device_type = ?info.device_type,
             driver = %info.driver,
             driver_info = %info.driver_info,
+            video_memory_mib = memory.map_or(0, |bytes| bytes >> 20),
             "Selected GPU adapter"
         );
 
@@ -615,6 +680,13 @@ impl RenderContext {
                 // SAFETY: no safety obligation can be discharged here; this
                 // is an acknowledgement, and it is scoped as narrowly as
                 // the API allows.
+                // A card under 12 GB takes its memory in small blocks (8 to 64 MB, not 128 to 256): in the Town the big
+                // blocks left 1.4 GB reserved and unused (8 Nov 2026), enough to push an 8 GB laptop into swapping.
+                memory_hints: if memory.is_some_and(|bytes| bytes < 12 << 30) {
+                    wgpu::MemoryHints::MemoryUsage
+                } else {
+                    wgpu::MemoryHints::Performance
+                },
                 experimental_features: if ray_tracing {
                     unsafe { wgpu::ExperimentalFeatures::enabled() }
                 } else {
@@ -624,7 +696,7 @@ impl RenderContext {
             })
             .await
             .expect("Failed to request wgpu device with required features");
-        watch_gpu_errors(&device, &adapter.get_info());
+        watch_gpu_errors(&device, &adapter.get_info(), memory);
 
         let surface_caps = surface.get_capabilities(&adapter);
 
@@ -671,6 +743,16 @@ impl RenderContext {
             config,
             features,
         }
+    }
+
+    /// The card's own memory in bytes, where the backend can tell (Vulkan): see [`adapter_video_memory`].
+    pub fn video_memory(&self) -> Option<u64> {
+        adapter_video_memory(&self.adapter)
+    }
+
+    /// Whether the GPU is built into the processor, sharing the system's memory rather than having its own.
+    pub fn is_integrated_gpu(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
     }
 
     /// Whether the GPU-driven indirect draw path (Phase 15) can be used.
