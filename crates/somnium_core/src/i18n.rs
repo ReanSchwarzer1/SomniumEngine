@@ -267,17 +267,16 @@ pub fn catalog_to_table(catalog: &Catalog) -> somnium_ui::data_table::DataTable 
 /// The directory being unreadable, or any file in it not being a table.
 pub fn load_catalog(dir: &std::path::Path, default_locale: &str) -> Result<Catalog, String> {
     let mut catalog = Catalog::new(default_locale);
-    let entries = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let entries = somnium_vfs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let mut files: Vec<std::path::PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
+        .into_iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     // Sorted, so a catalog loaded twice has its locales in the same order and
     // anything derived from it — a table's columns, a language menu — is stable.
     files.sort();
     for path in files {
-        let text = std::fs::read_to_string(&path)
+        let text = somnium_vfs::read_to_string(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let table: Table = serde_json::from_str(&text)
             .map_err(|error| format!("{}: not a string table: {error}", path.display()))?;

@@ -214,7 +214,9 @@ pub fn read_header(path: &std::path::Path) -> Result<Option<SceneHeader>, String
 /// A message when the file cannot be read, its framing is corrupt, or its body
 /// is not JSON.
 pub fn read(path: &std::path::Path) -> Result<(Option<SceneHeader>, serde_json::Value), String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    // Through the packs layer: a packed copy of a game keeps its scenes in
+    // pack files, and with nothing mounted this is the disk read it always was.
+    let bytes = somnium_vfs::read(path).map_err(|error| error.to_string())?;
     let (header, body) = split(&bytes)?;
     let document: serde_json::Value =
         serde_json::from_slice(body).map_err(|error| error.to_string())?;

@@ -425,7 +425,7 @@ pub const LAYER_TILING: [f32; TERRAIN_LAYER_COUNT as usize] = [
 /// Keys that are not numbers (a `"_note"`) are ignored.
 pub fn layer_tiling_at(asset_dir: &Path) -> [f32; TERRAIN_LAYER_COUNT as usize] {
     let mut tiling = LAYER_TILING;
-    let Ok(text) = std::fs::read_to_string(asset_dir.join("layer_tiling.json")) else {
+    let Ok(text) = somnium_vfs::read_to_string(asset_dir.join("layer_tiling.json")) else {
         return tiling;
     };
     let widths: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(&text) {
@@ -839,8 +839,9 @@ impl TerrainVirtualTextureGpu {
             .get(id.layer as usize)
             .ok_or_else(|| format!("invalid terrain VT layer {}", id.layer))?;
         let path = bc7_pack_path(&self.asset_dir, material, suffix);
-        let mut file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
-        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len() as usize;
+        let mut file = somnium_vfs::open(&path).map_err(|e| format!("{path}: {e}"))?;
+        // The length of the file as opened, in a pack or on the disk. Every read below seeks from the start.
+        let len = file.seek(SeekFrom::End(0)).map_err(|e| format!("{path}: {e}"))? as usize;
         let mut encoded = self.source_resolution(id.layer);
         while encoded <= 4096 && bc7_chain_bytes(encoded) != len {
             encoded *= 2;
@@ -1005,8 +1006,8 @@ fn bc7_pack_path(asset_dir: &Path, material: &str, suffix: &str) -> String {
 
 fn bc7_packs_complete(asset_dir: &Path) -> bool {
     LAYER_MATERIALS.iter().all(|m| {
-        std::path::Path::new(&bc7_pack_path(asset_dir, m, "albedo")).is_file()
-            && std::path::Path::new(&bc7_pack_path(asset_dir, m, "surface")).is_file()
+        somnium_vfs::is_file(bc7_pack_path(asset_dir, m, "albedo"))
+            && somnium_vfs::is_file(bc7_pack_path(asset_dir, m, "surface"))
     })
 }
 
@@ -1071,7 +1072,7 @@ fn load_bc7_mips(
     size: u32,
 ) -> Result<Vec<Vec<u8>>, String> {
     let path = bc7_pack_path(asset_dir, material, suffix);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = somnium_vfs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let mut encoded = size;
     while encoded <= 4096 {
         if bytes.len() == bc7_chain_bytes(encoded) {
@@ -1098,9 +1099,7 @@ fn validate_bc7_pack(
     runtime_size: u32,
 ) -> Result<(), String> {
     let path = bc7_pack_path(asset_dir, material, suffix);
-    let len = std::fs::metadata(&path)
-        .map_err(|e| format!("{path}: {e}"))?
-        .len() as usize;
+    let len = somnium_vfs::len(&path).ok_or_else(|| format!("{path}: no such file"))? as usize;
     let mut encoded = runtime_size;
     while encoded <= 4096 {
         if len == bc7_chain_bytes(encoded) {
@@ -1201,7 +1200,7 @@ fn load_packed(
         .join(format!("{material}_{suffix}.png"))
         .to_string_lossy()
         .into_owned();
-    let img = image::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let img = somnium_asset::packed::open_image(&path).map_err(|e| format!("{path}: {e}"))?;
     let img = if img.width() == size && img.height() == size {
         img
     } else {
@@ -1335,8 +1334,11 @@ fn mean_albedo_source(asset_dir: &Path, index: usize) -> [f32; 4] {
     let material = LAYER_MATERIALS[index];
     let albedo = asset_dir.join(format!("{material}_albedo.png"));
     let surface = asset_dir.join(format!("{material}_surface.png"));
-    if image::image_dimensions(&surface).is_ok()
-        && let Ok(image) = image::open(&albedo)
+    // Asked for before it is opened: a layer with no photographs (a procedural one, or one no level paints, which a
+    // packed game leaves out) is the usual case, not a missing file to warn about.
+    if somnium_vfs::is_file(&surface)
+        && somnium_asset::packed::image_reader(&surface).is_ok_and(|reader| reader.into_dimensions().is_ok())
+        && let Ok(image) = somnium_asset::packed::open_image(&albedo)
     {
         return mean_linear_albedo(&image.to_rgba8().into_raw());
     }

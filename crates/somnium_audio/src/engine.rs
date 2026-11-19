@@ -58,7 +58,7 @@ pub enum AudioError {
         /// The decoder's own error.
         source: kira::sound::FromFileError,
     },
-    /// A sound file is not on disk.
+    /// A sound file is neither in the game's pack files nor on disk.
     #[error("Sound file not found: {0}")]
     MissingFile(String),
     /// Playback failed.
@@ -94,17 +94,23 @@ impl Sounds {
             self.hits += 1;
             return Ok(data.clone());
         }
-        if !path.exists() {
+        if !somnium_vfs::exists(path) {
             // A distinct error from a decode failure, because the two have
             // different causes: a missing file is usually a typo or a build that
             // did not copy assets, and a decode failure is a bad file. Telling
             // them apart in the log saves the wrong investigation.
             return Err(AudioError::MissingFile(path.display().to_string()));
         }
-        let data = StaticSoundData::from_file(path).map_err(|source| AudioError::LoadError {
-            path: path.display().to_string(),
-            source,
-        })?;
+        // The bytes come through the packs layer, so a sound a packed copy
+        // keeps in a pack file decodes exactly as a loose one does. A read that
+        // fails is the same I/O error `from_file` reported.
+        let data = somnium_vfs::read(path)
+            .map_err(kira::sound::FromFileError::from)
+            .and_then(|bytes| StaticSoundData::from_cursor(std::io::Cursor::new(bytes)))
+            .map_err(|source| AudioError::LoadError {
+                path: path.display().to_string(),
+                source,
+            })?;
         self.misses += 1;
         self.cache.insert(path.to_path_buf(), data.clone());
         Ok(data)
@@ -537,5 +543,46 @@ mod tests {
         assert_eq!(sounds.len(), 0);
         sounds.clear();
         assert!(sounds.is_empty());
+    }
+
+    /// A sound a packed game keeps only in a pack file loads as the loose file does (TSF's packed Steam copy,
+    /// 19 Nov 2026): the same frames, and a sound in neither is still reported as missing, not as a bad file.
+    #[test]
+    fn a_sound_only_a_pack_holds_loads_as_the_loose_one_does() {
+        let dir = std::env::temp_dir().join(format!("somnium-audio-pack-{}", std::process::id()));
+        let loose = dir.join("loose");
+        std::fs::create_dir_all(loose.join("assets/audio")).unwrap();
+        // A second of 8 kHz mono 16-bit PCM in a 44-byte WAV header.
+        let samples: Vec<u8> = (0..8000i32).flat_map(|n| (((n * 37) % 2000 - 1000) as i16).to_le_bytes()).collect();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&samples);
+        std::fs::write(loose.join("assets/audio/step.wav"), &wav).unwrap();
+        let pack = dir.join("content.pak");
+        somnium_vfs::write_pack(&pack, &[("assets/audio/step.wav".into(), loose.join("assets/audio/step.wav"))]).unwrap();
+        // The copy as shipped: the pack and no loose sound.
+        let copy = dir.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        somnium_vfs::mount(&copy, &[pack]).unwrap();
+        let mut sounds = Sounds::new();
+        let from_disk = sounds.load(loose.join("assets/audio/step.wav")).expect("the loose sound loads");
+        let from_pack = sounds.load(copy.join("assets/audio/step.wav")).expect("the packed sound loads");
+        assert_eq!(from_pack.frames.len(), 8000);
+        assert_eq!(from_pack.frames.len(), from_disk.frames.len());
+        assert_eq!(from_pack.sample_rate, from_disk.sample_rate);
+        assert!(from_pack.frames.iter().zip(from_disk.frames.iter()).all(|(a, b)| a.left == b.left && a.right == b.right));
+        assert!(matches!(sounds.load(copy.join("assets/audio/none.wav")), Err(AudioError::MissingFile(_))));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

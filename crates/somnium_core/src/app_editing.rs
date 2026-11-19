@@ -123,7 +123,7 @@ struct Baseline {
 pub(crate) fn project_relative(root: Option<&Path>, path: &Path) -> String {
     // The project root may be held in its canonical form (`\\?\F:\...`) while a scene path was joined from the
     // plain one, or the other way round: try both before giving up on a relative path.
-    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    let canonical = |p: &Path| somnium_vfs::canonicalize(p).ok();
     let relative = root.and_then(|root| {
         path.strip_prefix(root).ok().map(Path::to_path_buf).or_else(|| {
             let (root, path) = (canonical(root)?, canonical(path)?);

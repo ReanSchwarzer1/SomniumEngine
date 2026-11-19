@@ -21,6 +21,7 @@ members = [
     "crates/somnium_ui",
     "crates/somnium_asset",
     "crates/somnium_voxel",
+    "crates/somnium_vfs",
     "examples/hello_engine",
     "examples/vvardenfell",
     "tools/assetcook",
@@ -72,6 +73,7 @@ somnium_physics  = { path = "crates/somnium_physics" }
 somnium_audio    = { path = "crates/somnium_audio" }
 somnium_ui       = { path = "crates/somnium_ui" }
 somnium_asset    = { path = "crates/somnium_asset" }
+somnium_vfs      = { path = "crates/somnium_vfs" }
 somnium_voxel    = { path = "crates/somnium_voxel" }
 
 # -- Windowing & Input ------------------------------------------------------

@@ -132,7 +132,7 @@ pub fn create_default_texture_bind_group(
         format: wgpu::TextureFormat,
         fallback: [u8; 4],
     ) -> wgpu::TextureView {
-        let (width, height, bytes) = match image::open(path) {
+        let (width, height, bytes) = match somnium_asset::packed::open_image(path) {
             Ok(image) => {
                 let image = image.to_rgba8();
                 (image.width(), image.height(), image.into_raw())

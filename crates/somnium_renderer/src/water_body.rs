@@ -213,7 +213,9 @@ fn load_assets(
     }
     let resolve = |path: &str| {
         let direct = std::path::PathBuf::from(path);
-        if direct.exists() {
+        // A packed copy never looks in the tree it was built from: maps its
+        // packs lack must fail on the developer's machine as on a player's.
+        if somnium_vfs::exists(&direct) || somnium_vfs::mounted() {
             direct
         } else {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -224,13 +226,13 @@ fn load_assets(
     let mask_path = resolve(GREAT_LAKES_MASK);
     let depth_path = resolve(GREAT_LAKES_DEPTH);
     let sdf_path = resolve(GREAT_LAKES_SHORE_SDF);
-    let mask_image = image::open(&mask_path)
+    let mask_image = somnium_asset::packed::open_image(&mask_path)
         .map_err(|e| format!("{GREAT_LAKES_MASK}: {e}"))?
         .to_luma8();
-    let depth_image = image::open(&depth_path)
+    let depth_image = somnium_asset::packed::open_image(&depth_path)
         .map_err(|e| format!("{GREAT_LAKES_DEPTH}: {e}"))?
         .to_luma16();
-    let sdf_image = image::open(&sdf_path)
+    let sdf_image = somnium_asset::packed::open_image(&sdf_path)
         .map_err(|e| format!("{GREAT_LAKES_SHORE_SDF}: {e}"))?
         .to_luma16();
     let size = [mask_image.width(), mask_image.height()];

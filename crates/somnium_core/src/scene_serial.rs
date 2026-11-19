@@ -251,7 +251,7 @@ mod tests {
 /// responsible for actually spawning entities from the parsed data, since
 /// mesh reconstruction requires GPU access not available here.
 pub fn parse_scene(path: &str) -> Result<serde_json::Value, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| format!("Read error: {e}"))?;
+    let content = somnium_vfs::read_to_string(path).map_err(|e| format!("Read error: {e}"))?;
     let scene: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| format!("JSON parse error: {e}"))?;
     let version = scene["version"].as_u64().unwrap_or(0);

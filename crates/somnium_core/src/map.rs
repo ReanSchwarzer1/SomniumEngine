@@ -79,7 +79,7 @@ pub fn parse_map_kind_json(text: &str) -> Result<MapKind, String> {
 
 /// Read a version-2 map file and return its factory kind.
 pub fn parse_map_file(path: &str) -> Result<MapKind, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| format!("Read error: {e}"))?;
+    let content = somnium_vfs::read_to_string(path).map_err(|e| format!("Read error: {e}"))?;
     parse_map_kind_json(&content)
 }
 

@@ -2677,7 +2677,7 @@ impl<G: GameApp> Engine<G> {
             })
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .filter_map(|source| self.imported_source_path(source).ok()?.canonicalize().ok())
+            .filter_map(|source| somnium_vfs::canonicalize(self.imported_source_path(source).ok()?).ok())
             .collect();
         let released = self.imported_uploads.retain_sources(&keep);
         let retained = self.imported_uploads.vertex_offsets();
@@ -3038,7 +3038,7 @@ impl<G: GameApp> Engine<G> {
                     renderer.create_terrain_with_asset_dir(ctx, desc, &asset_dir)
                 };
                 let sidecar = format!("{path}.terrain{}.bin", component.terrain_id);
-                if (!existed || std::path::Path::new(&sidecar).is_file())
+                if (!existed || somnium_vfs::is_file(&sidecar))
                     && let Some(terrain) = renderer.terrain_mut(id)
                 {
                     match terrain.load_binary(&sidecar) {
@@ -3506,7 +3506,7 @@ impl<G: GameApp> Engine<G> {
     /// `DataTable` and never learns what a catalogue is.
     fn load_localisation(&mut self) {
         let dir = self.locale_dir();
-        if !dir.is_dir() {
+        if !somnium_vfs::is_dir(&dir) {
             // A project with no translations is the ordinary case, not an
             // error. The panel opens empty and says nothing alarming.
             return;
@@ -5481,7 +5481,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 // Levels first, then a separator (empty path), then recents
                 // that are not levels — fewer of them beside a level list, so
                 // the menu still fits a 900-pixel window.
-                let entry = |path: &std::path::PathBuf| (path.to_string_lossy().into_owned(), path.exists());
+                let entry = |path: &std::path::PathBuf| (path.to_string_lossy().into_owned(), somnium_vfs::exists(path));
                 let recent_cap = if self.level_scenes.is_empty() { usize::MAX } else { 5 };
                 let recents: Vec<_> = self
                     .recent_scenes
@@ -6603,8 +6603,12 @@ impl<G: GameApp> Engine<G> {
         // thumbnail requests, preview jobs, external imports — has to keep
         // running on a frame where the inventory has nothing to do.
         let due = self.asset_scan.is_none() && now >= self.next_asset_scan;
+        // A packed copy does not change under it, and its content is in pack files with no folders to walk:
+        // one fixed stamp lists it once, and again only where something here clears the stamp. A player run on
+        // loose files (Play From Start, --standalone) keeps the full scan and still sees a file change while it runs.
+        let packed = self.config.player_mode && somnium_vfs::mounted();
         let changed = due && {
-            let stamp = content_root_stamp(&self.config.content_root);
+            let stamp = if packed { (0, 0) } else { content_root_stamp(&self.config.content_root) };
             let moved = self.asset_scan_stamp != Some(stamp);
             self.asset_scan_stamp = Some(stamp);
             self.next_asset_scan = now + std::time::Duration::from_millis(350);
@@ -6617,6 +6621,12 @@ impl<G: GameApp> Engine<G> {
                 .submit("Asset inventory", JobPriority::Background, move |ctx| {
                     ctx.check_cancelled()
                         .map_err(|error| format!("{error:?}"))?;
+                    if packed {
+                        // What is there and where, with nothing hashed or parsed. The dependency index is the
+                        // editor's, so a packed copy's is empty.
+                        let snapshot = somnium_asset::database::AssetDb::scan_player(root)?;
+                        return Ok((snapshot, somnium_asset::depend::DependencyIndex::default()));
+                    }
                     let snapshot = somnium_asset::database::AssetDb::scan(root)?;
                     ctx.set_progress(0.8);
                     // On the job, not on the frame: this opens every scene,
@@ -9427,7 +9437,7 @@ impl<G: GameApp> Engine<G> {
             return;
         }
         let FoliageEntry { name, path, .. } = FOLIAGE_PALETTE[idx];
-        if !std::path::Path::new(path).exists() {
+        if !somnium_vfs::exists(path) {
             warn!("Foliage: {name} is not installed at {path}");
             return;
         }

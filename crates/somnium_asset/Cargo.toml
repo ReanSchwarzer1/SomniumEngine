@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+# Packed game data: content reads go through it, so a packed copy and loose files read alike.
+somnium_vfs = { workspace = true }
 thiserror = { workspace = true }
 # MORROWIND-U. The pose seam: an importer that reads a skin needs the types a
 # skin is made of, and they live in a crate with no renderer dependency.

@@ -171,7 +171,7 @@ impl<G: GameApp> Engine<G> {
                 let Ok(resolved) = resolved else {
                     continue; // the install reports it, as a scene open would
                 };
-                if resolved.canonicalize().is_ok_and(|canonical| uploaded.contains(&canonical)) {
+                if somnium_vfs::canonicalize(&resolved).is_ok_and(|canonical| uploaded.contains(&canonical)) {
                     continue;
                 }
                 let Ok(scene) = somnium_asset::load_gltf_for(&resolved, Some(&parts)) else {
@@ -262,7 +262,7 @@ impl<G: GameApp> Engine<G> {
         // Which uploads this cell keeps alive (for eviction once no loaded cell draws them).
         let sources: Vec<PathBuf> = cells::sources_of(document)
             .into_keys()
-            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
+            .filter_map(|source| somnium_vfs::canonicalize(self.imported_source_path(&source).ok()?).ok())
             .collect();
         for source in &sources {
             *self.cell_streamer.source_users.entry(source.clone()).or_default() += 1;
@@ -331,7 +331,7 @@ impl<G: GameApp> Engine<G> {
             .filter_map(|e| self.world.get::<crate::ImportedMesh>(e).map(|m| m.source.clone()))
             .collect::<HashSet<String>>()
             .into_iter()
-            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
+            .filter_map(|source| somnium_vfs::canonicalize(self.imported_source_path(&source).ok()?).ok())
             .collect();
         let (mut meshes, mut materials) = (Vec::new(), Vec::new());
         let mut released = 0;

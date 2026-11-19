@@ -72,7 +72,12 @@ impl SceneEdits {
     /// overwrite the work in it.
     pub fn read(scene: &Path) -> Result<Option<Self>, String> {
         let path = layer_path(scene);
-        let text = match std::fs::read_to_string(&path) {
+        // Most scenes have no layer. A packed copy asks first, so the read below doesn't report one as a file left
+        // out of the packs.
+        if somnium_vfs::mounted() && !somnium_vfs::is_file(&path) {
+            return Ok(None);
+        }
+        let text = match somnium_vfs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{}: {error}", path.display())),

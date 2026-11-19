@@ -133,7 +133,7 @@ struct ManifestFile {
 
 /// Read a manifest; cell files come back resolved against its folder.
 pub fn read_manifest(path: &Path) -> Result<Vec<CellEntry>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = somnium_vfs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file: ManifestFile = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if file.version != 1 {
         return Err(format!("{}: manifest version {} is not 1", path.display(), file.version));

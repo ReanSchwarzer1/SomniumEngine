@@ -4,7 +4,6 @@
 use somnium_renderer::renderer::UploadedNode;
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::Read,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -20,6 +19,16 @@ struct FileStamp {
 }
 
 fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
+    // A packed copy's files have no metadata of their own: the length is the pack's record of the file and the time
+    // is the pack's, which moves only with a new build. A run that mounts no packs asks the disk once, as before.
+    if somnium_vfs::mounted()
+        && let Some(length) = somnium_vfs::len(path)
+    {
+        return Some(Some(FileStamp {
+            length,
+            modified: somnium_vfs::modified(path)?,
+        }));
+    }
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => Some(Some(FileStamp {
             length: meta.len(),
@@ -40,10 +49,10 @@ impl SourceStamp {
     /// Unsupported or unreadable sources simply bypass the cache; the importer
     /// retains responsibility for reporting its own useful loading errors.
     pub(super) fn read(source: &Path) -> Option<Self> {
-        let source = source.canonicalize().ok()?;
+        let source = somnium_vfs::canonicalize(source).ok()?;
         let mut files = BTreeMap::new();
         let stamp = file_stamp(&source)??;
-        let mut stream = File::open(&source).ok()?;
+        let mut stream = somnium_vfs::open(&source).ok()?;
         let mut json = Vec::new();
         if source.extension()?.eq_ignore_ascii_case("glb") {
             let mut header = [0_u8; 20];
@@ -303,6 +312,25 @@ mod tests {
         bytes.push(b' ');
         std::fs::write(path, bytes).unwrap();
         assert!(!before.is_current());
+    }
+
+    #[test]
+    fn a_source_only_a_pack_holds_has_a_stamp_that_stays_current() {
+        let fixture = Fixture::new();
+        let pack = fixture.0.join("content.pak");
+        let files = ["mesh.gltf", "mesh.bin", "leaf_diff.png"].map(|name| (name.to_string(), fixture.0.join(name)));
+        somnium_vfs::write_pack(&pack, &files).unwrap();
+        // The copy as shipped: a folder with nothing loose in it, and the pack mounted for it.
+        let copy = fixture.0.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        somnium_vfs::mount(&copy, &[pack.clone()]).unwrap();
+        let stamp = SourceStamp::read(&copy.join("MESH.gltf")).expect("a packed source has a stamp");
+        assert_eq!(stamp.source, copy.join("mesh.gltf"), "keyed as the pack wrote it, however the scene spelt it");
+        assert_eq!(stamp.files.len(), 4, "the source, its buffer, its image and the mask it does not have");
+        assert!(stamp.is_current());
+        assert_eq!(stamp, SourceStamp::read(&copy.join("mesh.gltf")).unwrap());
+        let _ = std::fs::remove_file(pack);
+        let _ = std::fs::remove_dir(copy);
     }
 
     #[test]

@@ -415,7 +415,7 @@ impl ScriptHost {
     ) -> Result<ScriptAssetId, Diagnostics> {
         let display = display_path(path);
         let asset = ScriptAssetId::from_path(&display);
-        let text = std::fs::read_to_string(path).map_err(|error| {
+        let text = somnium_vfs::read_to_string(path).map_err(|error| {
             let mut diagnostics = Diagnostics::default();
             diagnostics.push(host_diagnostic(
                 asset,
@@ -453,7 +453,7 @@ impl ScriptHost {
                 Some(root.join(format!("{name}.luau"))),
                 Some(root.join("assets").join(format!("{name}.luau"))),
             ];
-            if let Some(found) = candidates.into_iter().flatten().find(|p| p.is_file()) {
+            if let Some(found) = candidates.into_iter().flatten().find(|p| somnium_vfs::is_file(p)) {
                 let _ = self.import_with_dependencies(&found, depth + 1);
             }
         }
@@ -600,7 +600,7 @@ impl ScriptHost {
             let Some(path) = self.script_paths.get(&asset).cloned() else {
                 continue;
             };
-            match std::fs::read_to_string(&path) {
+            match somnium_vfs::read_to_string(&path) {
                 Ok(text) => {
                     if self.reload_script(asset, display_path(&path), text).is_ok() {
                         ok += 1;
@@ -635,7 +635,7 @@ impl ScriptHost {
         let (mut ok, mut failed) = (0, 0);
         for (asset, path) in paths {
             let display = display_path(&path);
-            match std::fs::read_to_string(&path) {
+            match somnium_vfs::read_to_string(&path) {
                 Ok(text) => {
                     if self.reload_script(asset, display, text).is_ok() {
                         ok += 1;
@@ -1273,12 +1273,12 @@ struct WatchState {
 }
 
 fn file_signature(path: &Path) -> FileSignature {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return FileSignature::Missing;
-    };
-    meta.modified().map_or(FileSignature::Missing, |at| {
-        FileSignature::Present(at, meta.len())
-    })
+    // Where the read looks, packs first. A packed script carries its pack's time and its own length, so the
+    // watcher sees it change only when a new build replaces the pack.
+    match (somnium_vfs::modified(path), somnium_vfs::len(path)) {
+        (Some(at), Some(len)) => FileSignature::Present(at, len),
+        _ => FileSignature::Missing,
+    }
 }
 
 /// A path as the editor and the diagnostics show it: project-relative
