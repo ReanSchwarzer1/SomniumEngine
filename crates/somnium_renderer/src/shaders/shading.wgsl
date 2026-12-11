@@ -15,6 +15,50 @@
 //!if LOCAL_SHADOWS
 enable wgpu_ray_query;
 @group(1) @binding(29) var local_shadow_accel: acceleration_structure;
+
+/// Whether the triangle a lamp's shadow ray met stops it. A cut-out card (a leaf, a grass blade, ground litter)
+/// stops it only where its texture is solid, by the same test the visibility pass and the shadow map draw it with.
+///
+/// 11 December 2026: the ray took every triangle as solid (the scene's BLASes are built opaque), so each card cast
+/// and received the shadow of its whole quad. Under a lamp held at the eye that is the torch on the Forest's
+/// ground: the litter cards lying on it showed as black rectangles, lit only where their own leaves are, because
+/// the ground seen through a card's holes had the card between it and the torch. The shadow map had the same
+/// fault and was fixed in Phase 17E (`shadow.wgsl`); the path tracer's `pt_clear` already asks this.
+fn lamp_ray_stopped(isect: RayIntersection) -> bool {
+    let inst = instances[isect.instance_custom_data];
+    let mat = materials[inst.material_id];
+    if mat.alpha_cutoff <= 0.0 || mat.albedo_map < 0 {
+        return true;
+    }
+    let base = inst.index_offset + isect.primitive_index * 3u;
+    let v0 = vertices[inst.vertex_offset + indices[base]];
+    let v1 = vertices[inst.vertex_offset + indices[base + 1u]];
+    let v2 = vertices[inst.vertex_offset + indices[base + 2u]];
+    let b = isect.barycentrics;
+    let uv = vec2<f32>(v0.u, v0.v) * (1.0 - b.x - b.y)
+        + vec2<f32>(v1.u, v1.v) * b.x + vec2<f32>(v2.u, v2.v) * b.y;
+    return textureSampleLevel(textures[mat.albedo_map], default_sampler, uv, 0.0).a >= mat.alpha_cutoff;
+}
+
+/// 1 where nothing that casts a shadow lies on the ray, 0 where something does; the first real hit is enough.
+/// Bit 10 of `shading_mode` (on unless `SOMNIUM_LAMP_CUTOUT` says otherwise, `renderer.rs`) lets the ray through
+/// the holes of cut-out cards: every triangle is then offered as a candidate (0x2, the BLASes being opaque) and an
+/// opaque one is confirmed at once, so a ray that meets no card costs one turn of the loop more than it did.
+fn lamp_ray_clear(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32) -> f32 {
+    var rq: ray_query;
+    if (cluster_params.shading_mode & 1024u) != 0u {
+        rayQueryInitialize(&rq, local_shadow_accel, RayDesc(0x6u, 0x1u, t_min, t_max, origin, dir));
+        while rayQueryProceed(&rq) {
+            if lamp_ray_stopped(rayQueryGetCandidateIntersection(&rq)) {
+                rayQueryConfirmIntersection(&rq);
+            }
+        }
+    } else {
+        rayQueryInitialize(&rq, local_shadow_accel, RayDesc(0x4u, 0x1u, t_min, t_max, origin, dir));
+        rayQueryProceed(&rq);
+    }
+    return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+}
 //!endif
 
 /// Direct practical shadows use the same built scene as indirect transport.
@@ -27,14 +71,10 @@ fn practical_visibility(p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3
         let delta = emitter - origin;
         let distance = length(delta);
         if distance > 0.10 {
-            var rq: ray_query;
             // Stop 6 cm short of the centre so the diffuser/enclosure does not
             // shadow its own authored source. This is a world-space fixture
             // tolerance, not a distance-dependent leak across room partitions.
-            rayQueryInitialize(&rq, local_shadow_accel,
-                RayDesc(0x4u, 0x1u, 0.008, distance - 0.06, origin, delta / distance));
-            rayQueryProceed(&rq);
-            return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+            return lamp_ray_clear(origin, delta / distance, 0.008, distance - 0.06);
         }
     }
     //!endif
@@ -149,11 +189,7 @@ fn skin_visibility(p: vec3<f32>, emitter: vec3<f32>, reach: f32) -> f32 {
         let delta = emitter - p;
         let distance = length(delta);
         if distance > reach + 0.07 {
-            var rq: ray_query;
-            rayQueryInitialize(&rq, local_shadow_accel,
-                RayDesc(0x4u, 0x1u, reach, distance - 0.06, p, delta / distance));
-            rayQueryProceed(&rq);
-            return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+            return lamp_ray_clear(p, delta / distance, reach, distance - 0.06);
         }
         return 1.0;
     }
@@ -2702,12 +2738,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // cardboard rather than a plant. Real leaves are curved, and a curved
     // surface fans its normals across its width.
     //
-    // Ported from `SpartanEngine-master/data/shaders/g_buffer.hlsl`, its
-    // "foliage curved normals": rotate the normal about the axis running along
-    // the card by an angle taken from how far across the card's *width* the
-    // pixel sits. Spartan carries a `width_percent` vertex attribute for this.
-    // Somnium substitutes `uv.x`, and that substitution is only valid when the
-    // material really is painted on cards whose UV runs 0..1 across one blade.
+    // The method is the published one for grass blades (Eric Wohllaib, "Procedural Grass in 'Ghost of Tsushima'",
+    // GDC 2021: a blade's normal is tilted outward across its width so a flat blade lights as a rounded one). Written
+    // here from that idea and the rotation formula below, 11 December 2026. How far across the card's *width* the
+    // pixel sits is read from `uv.x`, and that is only valid when the material really is painted on cards whose UV
+    // runs 0..1 across one blade.
     //
     // # Why the gate is `FOLIAGE_CARD` and not `FOLIAGE`
     //
@@ -2725,21 +2760,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // it. A crossed-quad billboard *is* a card and has the same normal spread
     // as a modelled tuft that is not one.
     if (material.flags & 4u) != 0u {
-        // ±60° across the card, matching the reference's 120° span.
-        let curve = clamp((uv.x - 0.5) * 2.0943951, -1.5707963, 1.5707963);
-        // The axis along the card's length: perpendicular to both the face
-        // normal and the direction the UV's x runs in.
-        let axis_raw = cross(surface.normal, tangent);
-        if dot(axis_raw, axis_raw) > 1.0e-12 {
-            let axis = normalize(axis_raw);
-            let c = cos(curve);
-            let s = sin(curve);
-            // Rodrigues' rotation of the normal about that axis.
-            surface.normal = normalize(
-                surface.normal * c
-                + cross(axis, surface.normal) * s
-                + axis * dot(axis, surface.normal) * (1.0 - c)
-            );
+        // The lean at this pixel: none on the card's centre line, 60 degrees at either edge (a third of a turn from
+        // edge to edge, which lights a blade as a half-round stem).
+        let lean = clamp((uv.x - 0.5) * 2.0943951, -1.5707963, 1.5707963);
+        // The direction across the card in its own plane: the tangent with its part along the normal taken out.
+        let across = tangent - surface.normal * dot(surface.normal, tangent);
+        if dot(across, across) > 1.0e-12 {
+            // A unit vector n turned by an angle towards a unit vector a at right angles to it is n cos + a sin.
+            surface.normal = normalize(surface.normal * cos(lean) + normalize(across) * sin(lean));
         }
     }
 

@@ -1006,6 +1006,33 @@ fn background_window_size(value: Option<&str>) -> Option<[u32; 2]> {
     }))
 }
 
+/// The window's title: a game's own name alone, or the editor's `Somnium Engine — scene •`.
+fn window_title(game: Option<&str>, scene: Option<&str>, dirty: bool) -> String {
+    if let Some(game) = game {
+        return game.to_string();
+    }
+    let mut title = "Somnium Engine".to_string();
+    if let Some(name) = scene {
+        title.push_str(" \u{2014} ");
+        title.push_str(name);
+    }
+    if dirty {
+        title.push_str(" \u{2022}");
+    }
+    title
+}
+
+#[cfg(test)]
+mod window_title_tests {
+    #[test]
+    fn a_game_s_window_carries_its_name_alone_and_the_editor_s_its_scene() {
+        use super::window_title;
+        assert_eq!(window_title(Some("The Somnus Fracture"), Some("campaign_forest.scene.json"), true), "The Somnus Fracture");
+        assert_eq!(window_title(None, Some("a.scene.json"), true), "Somnium Engine \u{2014} a.scene.json \u{2022}");
+        assert_eq!(window_title(None, None, false), "Somnium Engine");
+    }
+}
+
 #[cfg(test)]
 mod background_window_flag_tests {
     #[test]
@@ -1395,6 +1422,8 @@ pub struct UiManager {
     job_rows: Vec<(u64, String, f32, bool)>,
     /// The scene the title bar names.
     scene_name: Option<String>,
+    /// A player's build: the game's own name, the whole of the window's title (`set_game_title`).
+    game_title: Option<String>,
     /// Undo history entry names, oldest first.
     history_rows: Vec<String>,
     /// How many history entries have been applied.
@@ -2194,6 +2223,7 @@ impl UiManager {
             log_clock: std::time::Instant::now(),
             job_rows: Vec::new(),
             scene_name: None,
+            game_title: None,
             history_rows: Vec::new(),
             history_position: 0,
             edit_popup_open: false,
@@ -3599,6 +3629,13 @@ impl UiManager {
         self.refresh_title();
     }
 
+    /// A player's build names its window after the game and nothing else: the taskbar, Alt-Tab and a
+    /// screenshot's file name show the title, and the editor's would give the engine and the level's file.
+    pub fn set_game_title(&mut self, title: &str) {
+        self.game_title = Some(title.to_string());
+        self.refresh_title();
+    }
+
     /// `Somnium Engine — scene.somnium •` — CONTROL-J's accurate title bar.
     ///
     /// The bullet is the convention every editor uses for unsaved work, and
@@ -3606,14 +3643,7 @@ impl UiManager {
     /// down at the status bar. Composed here rather than at the two call
     /// sites so the facts it combines cannot get out of step.
     fn refresh_title(&mut self) {
-        let mut title = "Somnium Engine".to_string();
-        if let Some(name) = &self.scene_name {
-            title.push_str(" \u{2014} ");
-            title.push_str(name);
-        }
-        if self.scene_dirty {
-            title.push_str(" \u{2022}");
-        }
+        let title = window_title(self.game_title.as_deref(), self.scene_name.as_deref(), self.scene_dirty);
         self.native_ui
             .send(TextMessage::set_text(self.title_label, title.clone()));
         self.window.set_title(&title);

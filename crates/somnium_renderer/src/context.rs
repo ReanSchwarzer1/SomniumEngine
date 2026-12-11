@@ -680,13 +680,11 @@ impl RenderContext {
                 // SAFETY: no safety obligation can be discharged here; this
                 // is an acknowledgement, and it is scoped as narrowly as
                 // the API allows.
-                // A card under 12 GB takes its memory in small blocks (8 to 64 MB, not 128 to 256): in the Town the big
-                // blocks left 1.4 GB reserved and unused (8 Nov 2026), enough to push an 8 GB laptop into swapping.
-                memory_hints: if memory.is_some_and(|bytes| bytes < 12 << 30) {
-                    wgpu::MemoryHints::MemoryUsage
-                } else {
-                    wgpu::MemoryHints::Performance
-                },
+                // Every card takes its memory in small blocks (8 to 64 MB, not 128 to 256). gpu-allocator gives a block
+                // back only once nothing in it lives, so one small long-lived allocation pins a whole block: in the
+                // Town the big blocks left 1.4 GB reserved and unused on an 8 GB card (8 Nov 2026), and on a 16 GB card
+                // 2 to 3 GB stayed so after every level change (11 Dec 2026, release101 MEMORY_2.md).
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 experimental_features: if ray_tracing {
                     unsafe { wgpu::ExperimentalFeatures::enabled() }
                 } else {

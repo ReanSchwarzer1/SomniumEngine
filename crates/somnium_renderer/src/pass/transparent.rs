@@ -37,6 +37,8 @@ pub struct TransparentPass {
     sampler: wgpu::Sampler,
     env_view: wgpu::TextureView,
     env_sampler: wgpu::Sampler,
+    /// The fog volume, its sampler and its range, as the water pass holds them.
+    fog: (wgpu::TextureView, wgpu::Sampler, wgpu::Buffer),
 }
 
 impl TransparentPass {
@@ -47,6 +49,9 @@ impl TransparentPass {
         global_layout: &wgpu::BindGroupLayout,
         env_view: &wgpu::TextureView,
         env_sampler: &wgpu::Sampler,
+        fog_view: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+        fog_range: &wgpu::Buffer,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Transparent BGL"),
@@ -81,6 +86,33 @@ impl TransparentPass {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
+                    },
+                    count: None,
+                },
+                // bindings 4-6: the fog volume, its sampler and its range
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -202,6 +234,7 @@ impl TransparentPass {
             sampler,
             env_view: env_view.clone(),
             env_sampler: env_sampler.clone(),
+            fog: (fog_view.clone(), fog_sampler.clone(), fog_range.clone()),
         }
     }
 
@@ -225,6 +258,18 @@ impl TransparentPass {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(scene_copy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.fog.0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.fog.1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.fog.2.as_entire_binding(),
                 },
             ],
         })

@@ -153,6 +153,10 @@ struct ClusterParams {
 @group(1) @binding(2) var env_sampler: sampler;
 // The opaque scene as it stood before this pass, for refraction.
 @group(1) @binding(3) var scene_color: texture_2d<f32>;
+// The fog volume, as the opaque scene and the water read it.
+@group(1) @binding(4) var volumetrics: texture_3d<f32>;
+@group(1) @binding(5) var volumetric_sampler: sampler;
+@group(1) @binding(6) var<uniform> volumetric_range: vec4<f32>;
 
 const ENV_MAX_MIP: f32 = 5.0;
 
@@ -366,6 +370,19 @@ fn shade(in: VOut, front: bool) -> Glass {
     // Clear glass transmits what it does not reflect, tinted; coverage blocks.
     let tint = mix(vec3<f32>(1.0), material.base_color.rgb, 0.5);
     out.through = (vec3<f32>(1.0) - fresnel) * (1.0 - alpha) * tint;
+    // The fog between the eye and the pane, as the opaque scene takes it (shading.wgsl). What shows through the
+    // pane came fogged already; the pane's own share is dimmed and takes the air's light for what it covers.
+    // Without it a window 12 m off in fog kept its dirt at full strength: black panes in a pale wall (11 Dec 2026).
+    if volumetric_range.x > 0.0 && volumetric_range.y < 0.5 {
+        let dist = length(in.world_pos - view.camera_pos);
+        let slices = f32(textureDimensions(volumetrics).z);
+        let fog = textureSampleLevel(volumetrics, volumetric_sampler,
+            vec3<f32>(in.clip.xy / vec2<f32>(textureDimensions(scene_color)),
+                      saturate(dist / volumetric_range.x - 0.5 / slices)), 0.0);
+        let fade = saturate(dist / (volumetric_range.x / slices));
+        out.surface = out.surface * mix(1.0, fog.a, fade)
+            + exp(fog.rgb) * fade * (1.0 - dot(out.through, vec3<f32>(0.3333)));
+    }
     out.normal = n;
     out.bend = bend;
     return out;

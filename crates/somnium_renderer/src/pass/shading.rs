@@ -1793,10 +1793,38 @@ impl ShadingPass {
     }
 
     pub fn set_volumetric_range(&self, queue: &wgpu::Queue, range: f32) {
+        fn blend_fog_off() -> bool {
+            static RAIL: std::sync::LazyLock<Option<String>> =
+                std::sync::LazyLock::new(|| std::env::var("SOMNIUM_FOG_OVER_BLEND").ok());
+            match RAIL.as_deref() {
+                None => false,
+                Some("0") => true,
+                Some(file) => std::path::Path::new(file).exists(),
+            }
+        }
+        fn water_as_it_was() -> bool {
+            static RAIL: std::sync::LazyLock<Option<String>> =
+                std::sync::LazyLock::new(|| std::env::var("SOMNIUM_WATER_LAMPS").ok());
+            match RAIL.as_deref() {
+                None => false,
+                Some("0") => true,
+                Some(file) => std::path::Path::new(file).exists(),
+            }
+        }
         queue.write_buffer(
             &self.volumetric_range,
             0,
-            bytemuck::bytes_of(&[range, 0.0, 0.0, 0.0]),
+            // The second value is the A/B rail for the fog over glass and particles (transparent.wgsl,
+            // particle.wgsl): SOMNIUM_FOG_OVER_BLEND=0 is as it was (no fog on them); any other value names a
+            // file, and it is as it was while that file exists, so one run can picture both.
+            // The third is the same kind of rail for the water pass (water.wgsl): SOMNIUM_WATER_LAMPS, water
+            // without the lamps' highlight and with shore foam on still water, as it was.
+            bytemuck::bytes_of(&[
+                range,
+                f32::from(u8::from(blend_fog_off())),
+                f32::from(u8::from(water_as_it_was())),
+                0.0,
+            ]),
         );
     }
 

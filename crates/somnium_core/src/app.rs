@@ -140,6 +140,65 @@ fn shortcut_preserves_game_key(action: somnium_ui::commands::CommandAction) -> b
     matches!(action, somnium_ui::commands::CommandAction::SaveScene)
 }
 
+/// Take out of `textures` (authored materials' textures, by texture asset) every one `keep` does not name, returning
+/// the bindless slots they held for the caller to free.
+fn unused_material_textures(
+    textures: &mut std::collections::HashMap<somnium_asset::database::AssetId, i32>,
+    keep: &std::collections::HashSet<somnium_asset::database::AssetId>,
+) -> Vec<i32> {
+    let mut released = Vec::new();
+    textures.retain(|texture, slot| {
+        let kept = keep.contains(texture);
+        if !kept {
+            released.push(*slot);
+        }
+        kept
+    });
+    released
+}
+
+/// The authored materials a world draws with: each entity's own, and each vertex paint layer's (`sync_vertex_paint`
+/// resolves those without a `MaterialComponent`, so a scene's paint textures would otherwise be freed and loaded again).
+fn scene_material_assets(world: &World) -> std::collections::HashSet<somnium_asset::database::AssetId> {
+    let mut assets: std::collections::HashSet<_> = world
+        .entities_with::<MaterialComponent>()
+        .filter_map(|entity| world.get::<MaterialComponent>(entity).map(|material| material.asset))
+        .collect();
+    assets.extend(crate::vertex_paint::layer_assets(world));
+    assets
+}
+
+#[cfg(test)]
+mod material_texture_release_tests {
+    use somnium_asset::database::AssetId;
+
+    #[test]
+    fn the_scene_keeps_its_vertex_paint_layer_materials() {
+        let mut world = somnium_ecs::World::new();
+        world.spawn((crate::MaterialComponent { asset: AssetId::from_raw(1), runtime_id: 0 },));
+        world.spawn((crate::vertex_paint::VertexPaintComponent {
+            data: "z1:eJxjYGBgAAAABAAB".into(),
+            layer_g: AssetId::from_raw(2),
+            ..Default::default()
+        },));
+        let assets = super::scene_material_assets(&world);
+        assert!(assets.contains(&AssetId::from_raw(1)), "an entity's own material");
+        assert!(assets.contains(&AssetId::from_raw(2)), "a paint layer's material");
+    }
+
+    #[test]
+    fn a_scene_change_frees_only_the_textures_the_next_scene_does_not_name() {
+        let mut textures: std::collections::HashMap<AssetId, i32> =
+            [(AssetId::from_raw(1), 10), (AssetId::from_raw(2), 11), (AssetId::from_raw(3), 12)].into();
+        let keep = [AssetId::from_raw(2), AssetId::from_raw(9)].into();
+        let mut released = super::unused_material_textures(&mut textures, &keep);
+        released.sort();
+        assert_eq!(released, [10, 12]);
+        assert_eq!(textures, [(AssetId::from_raw(2), 11)].into(), "kept one stays, under its own slot");
+        assert!(super::unused_material_textures(&mut textures, &keep).is_empty(), "nothing is freed twice");
+    }
+}
+
 #[cfg(test)]
 mod shortcut_input_tests {
     use super::{shortcut_action_for, shortcut_preserves_game_key};
@@ -2631,6 +2690,7 @@ impl<G: GameApp> Engine<G> {
             }
         }
 
+        self.release_unused_material_textures();
         self.reconstruct_scene_gpu(path);
         crate::propagate_transforms(&mut self.world);
         info!(
@@ -2728,6 +2788,59 @@ impl<G: GameApp> Engine<G> {
             vertex_mib = vertex_bytes / 1_048_576,
             index_mib = index_bytes / 1_048_576,
             "Released outgoing scene uploads"
+        );
+    }
+
+    /// Hand back the authored materials' textures (`material_textures`) the scene just spawned does not use.
+    ///
+    /// They were kept for the rest of the session: every level's decals and lamp glass stayed on the card (RGBA8, no
+    /// mips) after it was left, 451 MB of the title's in every level and 170 MB more for each level visited (release101
+    /// MEMORY.md). Runs inside the scene load after the new entities spawn and before anything is submitted, so the GPU
+    /// is still idle from `wait_gpu`. Textures the scene does use stay; the rest load again, as at first, when a scene
+    /// names them (`sync_authored_material_components`, the particles).
+    fn release_unused_material_textures(&mut self) {
+        let mut keep = std::collections::HashSet::new();
+        for material in scene_material_assets(&self.world) {
+            if let Some(document) = self.material_documents.get(&material) {
+                let asset = &document.asset;
+                keep.extend([
+                    asset.albedo_map,
+                    asset.normal_map,
+                    asset.metallic_roughness_map,
+                    asset.occlusion_map,
+                    asset.emissive_map,
+                    asset.height_map,
+                ]);
+            }
+        }
+        for entity in self.world.entities_with::<crate::ParticleEmitter>() {
+            if let Some(emitter) = self.world.get::<crate::ParticleEmitter>(entity) {
+                keep.insert(emitter.texture);
+            }
+        }
+        let released = unused_material_textures(&mut self.material_textures, &keep);
+        if released.is_empty() {
+            return;
+        }
+        let Some((renderer, ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref()) else {
+            return;
+        };
+        for &slot in &released {
+            if slot >= 0 && renderer.texture_pool.release(slot as u32) {
+                renderer.global_pool.clear_slot(slot as usize);
+            }
+        }
+        renderer.global_pool.update_textures(&ctx.device);
+        // A material still naming a freed slot would sample whatever image takes it next: each one is written again
+        // from the map, so a freed map reads as none until its texture is back.
+        let assets: Vec<_> = self.material_runtime.keys().copied().collect();
+        for asset in assets {
+            self.refresh_material_gpu(asset);
+        }
+        info!(
+            released = released.len(),
+            kept = self.material_textures.len(),
+            "Released material textures the scene does not use"
         );
     }
 
@@ -4028,7 +4141,8 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
 
         let size = LogicalSize::new(self.config.window_size.0, self.config.window_size.1);
         let mut attrs = WindowAttributes::default()
-            .with_title("Somnium Engine")
+            // A player's build is the game: its own name from the first frame (release audit X1, 11 Dec 2026).
+            .with_title(if self.config.player_mode { self.config.window_title.as_str() } else { "Somnium Engine" })
             .with_inner_size(size)
             .with_resizable(self.config.resizable)
             // MORROWIND-I. Created invisible and shown at the end of this
@@ -4119,6 +4233,11 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 self.foliage_failed = [false; 256];
                 self.renderer = Some(renderer);
                 self.ui_manager = Some(ui_manager);
+                if self.config.player_mode {
+                    if let Some(ui) = &mut self.ui_manager {
+                        ui.set_game_title(&self.config.window_title);
+                    }
+                }
 
                 // MORROWIND-M item 2. Read once at startup rather than on the
                 // asset inventory's job: a catalogue is a handful of files, and

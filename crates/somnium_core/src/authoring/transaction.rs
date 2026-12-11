@@ -314,13 +314,7 @@ impl AuthoringSession {
             }
         }
         let changed = changed_ids(&plan.before, &plan.after);
-        let command = WorldPatch {
-            before: plan.before.clone(),
-            after: plan.after.clone(),
-            label: plan.request.label.clone(),
-            before_runtime: capture_removed(world, &plan.before, &plan.after),
-            after_runtime: Vec::new(),
-        };
+        let command = undo_patch(world, &plan, &changed);
         if let Err(error) = apply_delta(world, &command.before, &command.after) {
             if let Err(rollback) = apply_delta(world, &command.after, &command.before) {
                 return Err(AuthoringError::new(
@@ -660,6 +654,29 @@ fn has_reference(value: &Value, id: &str) -> bool {
         _ => false,
     }
 }
+/// The undo step a commit keeps: only the entities it changed. `apply_delta` and `capture_removed` read nothing
+/// else, and two whole-world documents a commit held 0.5 to 1 GB each in a TSF level (11 Dec 2026).
+fn undo_patch(world: &World, plan: &PreparedPlan, changed: &[String]) -> WorldPatch {
+    WorldPatch {
+        before: only_entities(&plan.before, changed),
+        after: only_entities(&plan.after, changed),
+        label: plan.request.label.clone(),
+        before_runtime: capture_removed(world, &plan.before, &plan.after),
+        after_runtime: Vec::new(),
+    }
+}
+/// `doc` with only the entities whose persistent ids are in `ids`.
+fn only_entities(doc: &Value, ids: &[String]) -> Value {
+    let keep: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let entities: Vec<Value> = doc["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["persistent_id"].as_str().is_some_and(|id| keep.contains(id)))
+        .cloned()
+        .collect();
+    json!({ "entities": entities })
+}
 fn capture_removed(
     world: &World,
     before: &Value,
@@ -830,6 +847,34 @@ fn apply_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_commit_keeps_only_the_changed_entities_for_undo() {
+        let mut world = World::new();
+        let ids: Vec<_> = (0..50).map(|i| {
+            let id = PersistentId::mint();
+            world.spawn((id, Name::new(&format!("e{i}")), Transform::default()));
+            id
+        }).collect();
+        let mut s = AuthoringSession::new("test", "session");
+        let mut undo = UndoStack::new(10);
+        let mut selected = None;
+        let p = s.plan(&mut world, request(0, vec![Operation::Set {
+            entity: ids[7].to_string(), component: "somnium.Name".into(), field: "value".into(), value: json!("agent"),
+        }])).unwrap();
+        let token = p["plan_token"].as_str().unwrap().to_owned();
+        let plan = s.plans[&token].clone();
+        let patch = undo_patch(&world, &plan, &changed_ids(&plan.before, &plan.after));
+        assert_eq!(patch.before["entities"].as_array().unwrap().len(), 1, "the undo step held the whole world");
+        assert_eq!(patch.after["entities"].as_array().unwrap().len(), 1);
+        s.commit(&mut world, &mut undo, &mut selected, &json!({"request_id":"one","plan_token":token})).unwrap();
+        let e = world.entity_by_persistent_id(ids[7]).unwrap();
+        assert_eq!(world.get::<Name>(e).unwrap().as_str(), "agent");
+        s.history(&mut world, &mut undo, &mut selected, &json!({"action":"undo","expected_revision":1,"expected_cursor":1})).unwrap();
+        assert_eq!(world.get::<Name>(e).unwrap().as_str(), "e7");
+        assert_eq!(world.entity_count(), 50);
+        s.history(&mut world, &mut undo, &mut selected, &json!({"action":"redo","expected_revision":2,"expected_cursor":0})).unwrap();
+        assert_eq!(world.get::<Name>(e).unwrap().as_str(), "agent");
+    }
     fn request(revision: u64, operations: Vec<Operation>) -> PlanRequest {
         PlanRequest {
             expected_revision: revision,

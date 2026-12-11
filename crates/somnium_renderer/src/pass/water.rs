@@ -82,6 +82,9 @@ pub struct WaterPass {
     volumetric_view: wgpu::TextureView,
     volumetric_sampler: wgpu::Sampler,
     volumetric_range: wgpu::Buffer,
+    /// The light grid's lights, index list, cluster offsets and parameters (bindings 18 to 21): the lamps' highlight
+    /// on the water. Made once by `ClusterGrid::new`, so the handles stay good.
+    cluster: [wgpu::Buffer; 4],
     frame_buffer: wgpu::Buffer,
     previous_view_proj: glam::Mat4,
     previous_time: f32,
@@ -282,7 +285,24 @@ impl WaterPass {
         volumetric_view: &wgpu::TextureView,
         volumetric_sampler: &wgpu::Sampler,
         volumetric_range: &wgpu::Buffer,
+        cluster: &crate::cluster::ClusterGrid,
     ) -> Self {
+        let cluster = [
+            cluster.light_buffer.clone(),
+            cluster.index_buffer.clone(),
+            cluster.offset_buffer.clone(),
+            cluster.params_buffer.clone(),
+        ];
+        let cluster_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Water Shader"),
             source: wgpu::ShaderSource::Wgsl(shaders.source_or_panic("water.wgsl").into()),
@@ -463,6 +483,10 @@ impl WaterPass {
                         },
                         count: None,
                     },
+                    cluster_entry(18),
+                    cluster_entry(19),
+                    cluster_entry(20),
+                    cluster_entry(21),
                 ],
             });
 
@@ -771,6 +795,7 @@ impl WaterPass {
             volumetric_view: volumetric_view.clone(),
             volumetric_sampler: volumetric_sampler.clone(),
             volumetric_range: volumetric_range.clone(),
+            cluster,
             frame_buffer,
             previous_view_proj: glam::Mat4::IDENTITY,
             previous_time: 0.0,
@@ -1181,6 +1206,10 @@ impl WaterPass {
                     binding: 17,
                     resource: self.volumetric_range.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry { binding: 18, resource: self.cluster[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: self.cluster[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 20, resource: self.cluster[2].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 21, resource: self.cluster[3].as_entire_binding() },
             ],
         })
     }

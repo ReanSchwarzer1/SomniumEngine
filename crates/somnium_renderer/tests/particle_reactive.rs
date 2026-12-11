@@ -74,7 +74,31 @@ fn visible_sprite_coverage_respects_alpha_depth_empty_frames_and_viewports() {
     );
     let hdr_view = hdr.create_view(&Default::default());
     let depth_view = depth.create_view(&Default::default());
-    let mut pass = ParticlePass::new(&device, &Shaders::new(), &global_layout);
+    // No fog: a one-texel volume and a range of zero (the pass reads the fog between the eye and each sprite).
+    let fog = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let fog_range = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let mut pass = ParticlePass::new(
+        &device,
+        &Shaders::new(),
+        &global_layout,
+        &fog.create_view(&Default::default()),
+        &device.create_sampler(&Default::default()),
+        &fog_range,
+    );
     let particle = GpuParticle {
         position: [0.0, 0.0, 0.5],
         size: 1.0,
