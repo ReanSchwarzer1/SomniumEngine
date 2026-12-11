@@ -86,7 +86,8 @@ pub(crate) struct EditingState {
     /// What the last scene load did with its layer, for one toast.
     summary: Option<String>,
     /// Terrain was sculpted or painted, which the layer does not hold.
-    terrain_touched: bool,
+    /// Terrain sculpted or foliage painted since the start: the edit layer keeps neither, so Save says so.
+    pub(super) terrain_touched: bool,
     /// The card and the state it describes.
     card: Option<(CardKey, String)>,
     /// The undo generation the edited set was last checked at.
@@ -439,7 +440,12 @@ impl<G: GameApp> Engine<G> {
     /// After the scene spawned: say what its layer did.
     pub(super) fn edits_after_scene_spawn(&mut self) {
         if let Some(summary) = self.editing.summary.take() {
-            self.toast(&summary);
+            // A player is never told about the editor's edit layer; the log keeps the line.
+            if self.config.player_mode {
+                info!("{summary}");
+            } else {
+                self.toast(&summary);
+            }
         }
     }
 
@@ -692,7 +698,7 @@ impl<G: GameApp> Engine<G> {
                     format!("Saved {count} edited object{} to {file}", if count == 1 { "" } else { "s" })
                 };
                 if self.editing.terrain_touched {
-                    message.push_str(" (terrain sculpting is not kept there: File > Save Scene As keeps it)");
+                    message.push_str(" (terrain sculpting and foliage painting are not kept there: File > Save Scene As keeps them)");
                 }
                 self.toast(&message);
                 if let Some(ui) = self.ui_manager.as_mut() {
@@ -1781,9 +1787,27 @@ impl<G: GameApp> Engine<G> {
         Some(card)
     }
 
+    /// What the engine's shortcut dispatcher does with a key press, before the UI sees it: the command it claims, or
+    /// `None` when the key goes on to the UI and the game. A player build has no editor shortcuts; the game takes the
+    /// bare keys while it owns the keyboard (a play session, or the viewport flying); a text box with the focus
+    /// takes every key but Ctrl+S (`shortcut_action_with_focus`).
+    pub(super) fn editor_shortcut_for_key(
+        &self,
+        code: winit::keyboard::KeyCode,
+    ) -> Option<somnium_ui::commands::CommandAction> {
+        if self.config.player_mode {
+            return None;
+        }
+        let game_owns_keyboard = self.play_session_active
+            || self.ui_manager.as_ref().is_some_and(somnium_ui::UiManager::viewport_camera_active);
+        let text_focus = self.ui_manager.as_ref().is_some_and(somnium_ui::UiManager::has_text_focus);
+        super::shortcut_action_with_focus(code, self.shortcut_modifiers, game_owns_keyboard, text_focus)
+    }
+
     /// `SOMNIUM_EDITOR_SCRIPT`: scripted editor input for proof captures in a background window, inert unless set.
     /// Steps are `<frame>:<action>`, separated by `;`: `pick=<x>,<y>` (a click at that fraction of the window),
-    /// `select=<name part>` (the first entity whose name contains it), `cmd=<command id>`, `save`.
+    /// `select=<name part>` (the first entity whose name contains it), `cmd=<command id>`, `save`, and `type=<text>`
+    /// (typed into the box with the keyboard focus, all in one frame).
     pub(super) fn run_editor_script(&mut self) {
         static SCRIPT: std::sync::LazyLock<Vec<(u64, String)>> = std::sync::LazyLock::new(|| {
             std::env::var("SOMNIUM_EDITOR_SCRIPT")
@@ -1831,6 +1855,23 @@ impl<G: GameApp> Engine<G> {
                     if !ran {
                         warn!(id, "editor script: no such command, or it is disabled");
                     }
+                }
+                // Typing into the focused box (open it first, e.g. `cmd=editor.search.commands`, a frame or two
+                // before, since a box takes the focus on the frame after). Each character meets the decision a key
+                // press meets in the dispatcher (`editor_shortcut_for_key`): a key a shortcut would take is lost
+                // here as it is there, and the log names it.
+                Some(("type", text)) => {
+                    let mut typed = String::new();
+                    for c in text.chars() {
+                        if let Some(action) = super::key_code_for_char(c).and_then(|code| self.editor_shortcut_for_key(code)) {
+                            warn!(character = %c, ?action, "editor script: a shortcut took the key");
+                            continue;
+                        }
+                        if self.ui_manager.as_mut().is_some_and(|ui| ui.type_into_focus(&c.to_string())) {
+                            typed.push(c);
+                        }
+                    }
+                    info!(asked = text, typed = %typed, "editor script: typed into the focused box");
                 }
                 None if action == "save" => self.handle_editor_event(EditorEvent::SaveScene),
                 // The title bar's X: with unsaved edits, the editor asks before it closes.
