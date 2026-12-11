@@ -373,10 +373,12 @@ impl MaterialPreset {
     }
 }
 
-/// Read and validate a `.sommat` document.
+/// Read and validate a `.sommat` document. It comes through the packs layer,
+/// so a material a packed copy keeps in a pack file loads as a loose one does.
 pub fn load_material(path: impl AsRef<Path>) -> Result<MaterialAsset, String> {
     let path = path.as_ref();
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = somnium_vfs::read_to_string(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     let asset: MaterialAsset = serde_json::from_str(&text)
         .map_err(|error| format!("{}: invalid material: {error}", path.display()))?;
     if asset.header.version != MATERIAL_ASSET_VERSION {
@@ -399,7 +401,9 @@ pub fn save_material(
     let path = path.as_ref();
     asset.set_preview_rgba(preview_rgba)?;
     let text = serde_json::to_string_pretty(asset).map_err(|error| error.to_string())?;
-    fs::write(path, format!("{text}\n")).map_err(|error| format!("{}: {error}", path.display()))
+    // Written whole (a new file renamed over the old): a material hard-linked into another game folder or test copy
+    // is replaced here only.
+    crate::write_atomic(path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Create a new material without ever overwriting an existing asset.
@@ -534,10 +538,11 @@ pub fn materialize_gltf_assets(
     Ok(material_ids)
 }
 
-/// Worker-side texture decode for a material slot.
+/// Worker-side texture decode for a material slot. The picture comes through
+/// the packs layer, decoded as `image::open` decodes it.
 pub fn load_material_texture(path: impl AsRef<Path>) -> Result<crate::LoadedTexture, String> {
     let path = path.as_ref();
-    let image = image::open(path)
+    let image = crate::packed::open_image(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .into_rgba8();
     Ok(crate::LoadedTexture {

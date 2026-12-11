@@ -24,6 +24,8 @@ struct ParticleView {
     _pad0: f32,
     camera_up: [f32; 3],
     _pad1: f32,
+    eye: [f32; 3],
+    _pad2: f32,
 }
 const MAX_PARTICLES: usize = 10_000;
 struct ViewBuffers {
@@ -37,6 +39,8 @@ pub struct ParticlePass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// The fog volume, its sampler and its range, as the water pass holds them.
+    fog: (wgpu::TextureView, wgpu::Sampler, wgpu::Buffer),
     views: Vec<ViewBuffers>,
 }
 impl ParticlePass {
@@ -44,6 +48,9 @@ impl ParticlePass {
         device: &wgpu::Device,
         shaders: &crate::shaders::Shaders,
         global: &wgpu::BindGroupLayout,
+        fog_view: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+        fog_range: &wgpu::Buffer,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Textured particles"),
@@ -76,6 +83,32 @@ impl ParticlePass {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -145,6 +178,7 @@ impl ParticlePass {
             pipeline,
             layout,
             sampler,
+            fog: (fog_view.clone(), fog_sampler.clone(), fog_range.clone()),
             views: vec![],
         }
     }
@@ -177,6 +211,18 @@ impl ParticlePass {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.fog.0),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.fog.1),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.fog.2.as_entire_binding(),
                     },
                 ],
             });
@@ -231,6 +277,8 @@ impl ParticlePass {
                 _pad0: 0.0,
                 camera_up: up.to_array(),
                 _pad1: 0.0,
+                eye: view.inverse().w_axis.truncate().to_array(),
+                _pad2: 0.0,
             }),
         );
         let mut sorted: Vec<_> = particles

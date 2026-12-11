@@ -9,9 +9,18 @@
 // A histogram rather than a simple average because a scene's luminance range is
 // enormous once lights are in physical units — a sun disc at 10⁵ cd/m² sitting
 // in a few pixels would drag a plain mean far off what the frame actually looks
-// like. Binning in log space and discarding the darkest and brightest tails
-// meters the way a camera's centre-weighted average does: on the subject rather
-// than on the extremes.
+// like. Binning in log space averages log luminance, the scene key of Reinhard,
+// Stark, Shirley and Ferwerda, "Photographic Tone Reproduction for Digital
+// Images" (SIGGRAPH 2002); the near-black bucket is left out and each pixel is
+// weighted (`metering_weight`) so the meter reads the subject, not the extremes.
+//
+// The metered EV100 places that average at middle grey, and the stored exposure
+// is 1 / (1.2 * 2^EV100): saturation-based sensitivity as in Lagarde and de
+// Rousiers, "Moving Frostbite to Physically Based Rendering" (SIGGRAPH 2014
+// course notes). The exposure follows the metered value exponentially in time,
+// 1 - exp(-dt * rate), faster towards light than towards dark, as the eye
+// adapts (Pattanaik, Tumblin, Yee and Greenberg, "Time-Dependent Visual
+// Adaptation for Fast Realistic Image Display", SIGGRAPH 2000).
 
 struct ExposureParams {
     /// Reciprocal of the log-luminance range, for mapping luminance → bin.
@@ -61,6 +70,32 @@ fn luminance_to_bin(lum: f32) -> u32 {
     return u32(log_lum * 254.0 + 1.0);
 }
 
+/// How much one pixel counts towards the meter, in [0.0375, 1].
+///
+/// A flat whole-frame average is what made a shiny object in a mostly dark
+/// scene blow out: the dark majority pulled exposure up until the one bright
+/// thing clipped. So the meter weights pixels, as a camera's centre-weighted
+/// average meter does (the photographic practice, not any engine's code; the
+/// shape and the numbers are this engine's own, tuned on the game's scenes):
+///
+/// - Position. With p the pixel's place mapped to [-1, 1] on both axes and
+///   r2 = |p|^2, the weight is a Gaussian bump exp(-1.5 r2) over a floor:
+///   0.15 + 0.85 bump, as `mix`. 1 at the centre, about 0.2 in the corners.
+/// - Brightness. Above `knee_lo` cd/m² a pixel's say fades (smoothstep) until
+///   at `knee_hi` it keeps a quarter, so a glint or a sun disc cannot drag the
+///   meter off the subject.
+///
+/// The product of the two. Kept bit-equal to the weighting it replaced
+/// (tests/auto_exposure_weight_matches.rs), so the picture does not change.
+fn metering_weight(pixel: vec2<u32>, size: vec2<u32>, lum: f32, knee_lo: f32, knee_hi: f32) -> f32 {
+    let p = vec2<f32>(pixel) / vec2<f32>(size) * 2.0 - 1.0;
+    let r2 = dot(p, p);
+    let by_place = mix(0.15, 1.0, exp(-r2 * 1.5));
+    let unclipped = 1.0 - smoothstep(knee_lo, knee_hi, lum);
+    let by_brightness = mix(0.25, 1.0, unclipped);
+    return by_place * by_brightness;
+}
+
 var<workgroup> local_bins: array<atomic<u32>, 256>;
 
 @compute @workgroup_size(16, 16, 1)
@@ -79,20 +114,8 @@ fn build_histogram(
         let color = textureLoad(hdr_tex, vec2<i32>(gid.xy), 0).rgb;
         let lum = luminance(color);
 
-        // Weighted metering, after Spartan's `auto_exposure.hlsl`. A flat
-        // whole-frame average is what made a shiny object in a mostly dark
-        // scene blow out: the dark majority pulled exposure up until the one
-        // bright thing clipped.
-        //
-        // Two corrections. Centre weighting, because what the camera is aimed
-        // at is what should be correctly exposed — the same reason real meters
-        // are centre-weighted. And highlight suppression, so a specular
-        // glint or a sun disc cannot drag the meter far off the subject.
-        let uv = vec2<f32>(gid.xy) / vec2<f32>(dims) * 2.0 - 1.0;
-        let centre_weight = mix(0.15, 1.0, exp(-dot(uv, uv) * 1.5));
-        let highlight = 1.0 - smoothstep(
-            params.highlight_start_nits, params.highlight_end_nits, lum);
-        let weight = centre_weight * mix(0.25, 1.0, highlight);
+        let weight = metering_weight(gid.xy, dims, lum,
+            params.highlight_start_nits, params.highlight_end_nits);
 
         // The histogram counts in integers, so the weight is quantised. 64
         // steps is ample, and keeps the per-bin total inside u32 even if every

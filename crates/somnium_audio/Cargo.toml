@@ -8,6 +8,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+# Packed game data: content reads go through it, so a packed copy and loose files read alike.
+somnium_vfs = { workspace = true }
 kira = "0.9"
 glam = { workspace = true }
 thiserror = { workspace = true }

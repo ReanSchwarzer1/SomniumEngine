@@ -22,11 +22,6 @@ It is developed alongside ***The Somnus Fracture***, a first-person horror game
 > **Status:** pre-1.0, a single-author research project, developed and tested on Windows only. APIs, file formats and
 > defaults change often. Expect rough edges.
 
-> **Which branch:** `main` holds Somnium as of 30 October 2026. The November work this page names (edit layers,
-> packed game data, video-memory limits, the lamp's fog cut, faster path search, the level-editing tools for generated
-> worlds) is on the [`dev`](https://github.com/ReanSchwarzer1/SomniumEngine/tree/dev) branch and is not in `main` yet:
-> check out `dev` to build it.
-
 <p align="center">
   <img src="docs/media/tsf_facility_bay.jpg" width="100%"
        alt="A dim underground medical bay: a large scanner ring and its bed in a marked square, a wheelchair, a man in a white coat at a monitor, a steel stair to an upper floor">
@@ -69,7 +64,7 @@ Pick Somnium for compact levels and a pack format you can ship today. Pick Lucid
 
 ## Only in Somnium
 
-Each line was checked against the code on the `dev` branch.
+Each line was checked against the code in this tree.
 
 - **Packed game data** (`somnium_vfs`): a player's build reads its content from a few pack files instead of thousands
   of loose files. Mounted packs answer first and the disk is the fallback, so the editor and development runs read as
@@ -80,6 +75,22 @@ Each line was checked against the code on the `dev` branch.
 - **Fog cut for a lamp:** a light can leave the fog unlit, so a hand-held torch lights the ground and not the air in
   front of the eye.
 - **Faster path search:** searches keep their working memory, lean toward the goal and take each cell on once.
+
+## New in November 2026: fixes from Lucid
+
+Lucid's editor met these first, on Sunscar's world; they are carried over here, and The Somnus Fracture's whole test
+suite passes with them.
+
+- **Search boxes keep every key.** Typing in the command palette, the Outliner's search and the other search boxes no
+  longer loses letters such as t, r and s or fires shortcuts.
+- **Esc quits a player's game, never the editor.**
+- **Files are written whole.** Scenes (Save, Save As, autosave), materials, the asset index and `project.toml` are
+  written to a new file that is then renamed over the old one, so a crash mid-save cannot leave half a file.
+- **Ctrl+S says what the edit layer does not keep:** painted foliage, as it already said for sculpted ground.
+- **Move to Recycle Bin asks first** when the bin could not hold what would be erased.
+- **A scene refused for a repeated id names the entity** that repeats it, and how many ids repeat.
+- **A shipped game no longer shows the editor's edit-layer notices,** and letting the GPU go at exit is no longer
+  logged as a lost device.
 
 ## What the engine can do
 

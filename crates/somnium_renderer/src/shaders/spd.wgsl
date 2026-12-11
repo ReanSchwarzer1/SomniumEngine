@@ -13,10 +13,14 @@
 //
 // # Reference
 //
-// `SpartanEngine-master/data/shaders/amd_fidelity_fx/ffx_spd.h` and `spd.hlsl`
-// (AMD FidelityFX SPD, MIT). Specifically `SpdDownsampleMips_0_1_LDS` — the
-// no-wave-operations path, which is the one to port because WGSL has no
-// subgroup quad swizzles.
+// The structure derives from AMD FidelityFX Single Pass Downsampler: AMD's
+// `ffx_spd.h` (Copyright Advanced Micro Devices, Inc.; MIT licence, whose text
+// ships in the game's THIRD-PARTY-NOTICES.txt under "AMD FidelityFX CAS and
+// SPD"). Specifically `SpdDownsampleMips_0_1_LDS`, the no-wave-operations path,
+// which is the one to follow because WGSL has no subgroup quad swizzles. AMD's
+// header was read in the copy another engine bundles; nothing of that
+// engine's own wrapper is used: the load, the store and the reduction (a Hi-Z
+// `max` with odd sizes widened) are this engine's own.
 //
 // # What is deliberately different
 //

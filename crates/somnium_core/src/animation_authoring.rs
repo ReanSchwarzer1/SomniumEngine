@@ -272,7 +272,7 @@ pub fn event_timeline(
         .ok_or("Select an animation rig")?;
     let catalogue = somnium_ui::timeline::catalogues::animation();
     if !settings.events_timeline.is_empty() {
-        let json = std::fs::read_to_string(&settings.events_timeline).map_err(|e| e.to_string())?;
+        let json = somnium_vfs::read_to_string(&settings.events_timeline).map_err(|e| e.to_string())?;
         return somnium_ui::timeline::from_json(&json, &catalogue).map_err(|e| e.to_string());
     }
     let mut document = somnium_ui::timeline::TimelineDocument::new(catalogue.id, settings.duration);
@@ -477,7 +477,7 @@ fn build_state(
             },
         ]
     } else {
-        let json = std::fs::read_to_string(&settings.events_timeline)
+        let json = somnium_vfs::read_to_string(&settings.events_timeline)
             .map_err(|e| format!("Event timeline: {e}"))?;
         let timeline =
             somnium_ui::timeline::from_json(&json, &somnium_ui::timeline::catalogues::animation())

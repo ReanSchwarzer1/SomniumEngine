@@ -103,6 +103,19 @@ impl GpuLocalLight {
         self._pad[1] = -(cookie as f32);
         self
     }
+
+    /// This point or spot lamp scattering less in the fog than the air would have it: `cut` of its glow there taken
+    /// away (0 none, 1 all; `volumetric.wgsl` `local_inscatter`). For a lamp held at the eye, a hand torch: its own
+    /// beam is nearest the eye where it is brightest, so in a thick fog its glow lies between the eye and everything
+    /// it lights, brighter than they are. What it lights is untouched. Rides in the first padding float as a negative
+    /// number (an area lamp's width is never negative, and a point or a spot reads none).
+    #[must_use]
+    pub fn with_fog_cut(mut self, cut: f32) -> Self {
+        if self.light_type <= 1 && cut > 0.0 {
+            self._pad[0] = -cut.min(1.0);
+        }
+        self
+    }
 }
 
 /// Cluster grid parameters uploaded as a uniform / storage buffer.

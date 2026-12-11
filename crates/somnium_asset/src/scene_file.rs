@@ -214,7 +214,9 @@ pub fn read_header(path: &std::path::Path) -> Result<Option<SceneHeader>, String
 /// A message when the file cannot be read, its framing is corrupt, or its body
 /// is not JSON.
 pub fn read(path: &std::path::Path) -> Result<(Option<SceneHeader>, serde_json::Value), String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    // Through the packs layer: a packed copy of a game keeps its scenes in
+    // pack files, and with nothing mounted this is the disk read it always was.
+    let bytes = somnium_vfs::read(path).map_err(|error| error.to_string())?;
     let (header, body) = split(&bytes)?;
     let document: serde_json::Value =
         serde_json::from_slice(body).map_err(|error| error.to_string())?;
@@ -238,7 +240,9 @@ pub fn write(
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
     }
-    std::fs::write(path, encode(header, body)).map_err(|error| error.to_string())
+    // A new file renamed over the old (`write_atomic`): Save As and the autosave never leave half a scene, and a
+    // scene hard-linked into another game folder or test copy is replaced here only.
+    crate::write_atomic(path, &encode(header, body))
 }
 
 /// Seconds since the Unix epoch, or zero if the clock is before it.

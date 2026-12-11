@@ -242,7 +242,12 @@ impl PartitionStore {
     /// Load and validate a cell's actor documents.
     pub fn load_cell(&self, coord: CellCoord) -> Result<Vec<ActorRecord>, String> {
         let cell_root = self.cell_root(coord);
-        let index_bytes = match fs::read(cell_root.join("cell.json")) {
+        // A cell nobody authored has no index. A packed copy asks first, so the read below doesn't report one as a
+        // file left out of the packs.
+        if somnium_vfs::mounted() && !somnium_vfs::is_file(cell_root.join("cell.json")) {
+            return Ok(Vec::new());
+        }
+        let index_bytes = match somnium_vfs::read(cell_root.join("cell.json")) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.to_string()),
@@ -261,7 +266,7 @@ impl PartitionStore {
             .map(|id| {
                 let path = cell_root.join("actors").join(format!("{id}.json"));
                 let record: ActorRecord = serde_json::from_slice(
-                    &fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+                    &somnium_vfs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?,
                 )
                 .map_err(|error| error.to_string())?;
                 if record.id != id {
@@ -275,7 +280,7 @@ impl PartitionStore {
     /// Cook-derived assets attached to a cell, sorted and deduplicated.
     pub fn load_derived(&self, coord: CellCoord) -> Result<Vec<AssetId>, String> {
         let index: CellIndex = serde_json::from_slice(
-            &fs::read(self.cell_root(coord).join("cell.json"))
+            &somnium_vfs::read(self.cell_root(coord).join("cell.json"))
                 .map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;

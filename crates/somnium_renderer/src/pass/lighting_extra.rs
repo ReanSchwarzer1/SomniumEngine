@@ -401,7 +401,9 @@ impl LightingExtraPass {
         camera_pos: glam::Vec3,
         width: u32,
         height: u32,
-        mesh_sdf: &[MeshSdfDraw],
+        // Asked for only when the SDF is refilled this frame (a camera cell crossed, the scene changed): a list
+        // built for every draw every frame was a seventh of scene submission at 100,000 draws (Sunscar b2b05be).
+        mesh_sdf: &dyn Fn() -> Vec<MeshSdfDraw>,
     ) {
         if self.flags == 0 {
             self.cache_history_valid = false;
@@ -472,7 +474,7 @@ impl LightingExtraPass {
             );
             let dirty = force_rebuild || revision_ready;
             if dirty {
-                self.fill_sdf(queue, camera_pos, mesh_sdf);
+                self.fill_sdf(queue, camera_pos, &mesh_sdf());
                 self.last_sdf_origin = Some(origin);
                 self.last_sdf_scene_revision = Some(sdf_scene_revision);
                 self.pending_sdf_scene_revision = None;

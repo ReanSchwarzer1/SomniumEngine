@@ -186,7 +186,9 @@ fn local_inscatter(world_pos: vec3<f32>, ray_dir: vec3<f32>, uv: vec2<f32>, view
         if l.light_type == 1u {
             atten *= spot_shape(l.direction_ws, -dir, l.spot_cos_outer, l.spot_cos_inner, l._pad2);
         }
-        sum += l.color * atten * hg_phase(dot(ray_dir, dir), vol.fog_asymmetry);
+        // A lamp held at the eye may give up some of its glow here (`cluster.rs` `with_fog_cut`: a negative first
+        // padding float; a point or a spot has no width to keep there).
+        sum += l.color * atten * hg_phase(dot(ray_dir, dir), vol.fog_asymmetry) * (1.0 - saturate(-l._pad1));
     }
     return sum * VOL_LOCAL_GAIN;
 }

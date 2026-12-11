@@ -10,6 +10,43 @@
 //! Chosen by `SOMNIUM_GRAPHICS=low|medium|high|somnium` at start, or at run
 //! time through `SomniumRenderer::set_graphics_preset` (the settings menu).
 
+/// The longest side an imported texture keeps on the GPU, or 0 for no limit (the default). A larger one leaves out its
+/// top mip levels, each halving the side and quartering the memory, so a small card can hold a big level (TSF sets it
+/// from the card's memory before the first level loads, 8 Nov 2026). Textures already uploaded keep their size.
+static TEXTURE_SIDE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`TEXTURE_SIDE_LIMIT`].
+pub fn set_texture_side_limit(limit: u32) {
+    TEXTURE_SIDE_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TEXTURE_SIDE_LIMIT`].
+#[must_use]
+pub fn texture_side_limit() -> u32 {
+    TEXTURE_SIDE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The first of a mip chain's levels (`(width, height)`, largest first) to keep under `limit` (0 keeps them all): the
+/// first whose longer side fits. A block-compressed chain can only start at whole 4×4 blocks, as a BC texture's top
+/// level must be, so where none of those fits it keeps its smallest.
+#[must_use]
+pub fn first_kept_level(levels: impl IntoIterator<Item = (u32, u32)>, limit: u32, block_compressed: bool) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let mut kept = 0;
+    for (index, (w, h)) in levels.into_iter().enumerate() {
+        if block_compressed && (w % 4 != 0 || h % 4 != 0) {
+            continue;
+        }
+        kept = index;
+        if w.max(h) <= limit {
+            break;
+        }
+    }
+    kept
+}
+
 /// The four tiers a player picks from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GraphicsPreset {
@@ -183,5 +220,25 @@ mod tests {
         );
         assert_eq!(GraphicsPreset::from_name("ultra"), None);
         assert_eq!(GraphicsPreset::default(), GraphicsPreset::Somnium);
+    }
+
+    #[test]
+    fn a_texture_limit_keeps_the_first_level_that_fits_and_stays_whole_blocks() {
+        let chain = |mut w: u32, mut h: u32| {
+            let mut levels = vec![(w, h)];
+            while w > 1 || h > 1 {
+                (w, h) = ((w / 2).max(1), (h / 2).max(1));
+                levels.push((w, h));
+            }
+            levels
+        };
+        assert_eq!(first_kept_level(chain(2048, 2048), 0, true), 0, "no limit keeps the top");
+        assert_eq!(first_kept_level(chain(2048, 2048), 1024, true), 1);
+        assert_eq!(first_kept_level(chain(4096, 2048), 1024, true), 2);
+        assert_eq!(first_kept_level(chain(1024, 1024), 1024, true), 0, "a texture that fits is untouched");
+        // 1000 halves to 500 and then 250, which is not whole blocks: under 256 a BC chain stops at 500, RGBA8 at 250.
+        assert_eq!(first_kept_level(chain(1000, 1000), 256, true), 1);
+        assert_eq!(first_kept_level(chain(1000, 1000), 256, false), 2);
+        assert_eq!(first_kept_level(chain(2048, 2048), 512, true), 2);
     }
 }

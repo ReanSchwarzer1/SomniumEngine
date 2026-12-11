@@ -191,7 +191,7 @@ pub fn store(key: &[u8; 32], width: u32, height: u32, alpha: bool, levels: &[Vec
 pub type WarmPlan = std::collections::BTreeMap<String, Option<std::collections::HashSet<usize>>>;
 
 fn read_json(path: &std::path::Path) -> Result<serde_json::Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = somnium_vfs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // `SOMNIUM-SCENE 1 <len>`, a header line, then the document; plain JSON otherwise.
     let body = if text.starts_with("SOMNIUM-SCENE") { text.splitn(3, '\n').nth(2).unwrap_or("") } else { &text };
     serde_json::from_str(body).map_err(|e| format!("{}: {e}", path.display()))
@@ -210,10 +210,9 @@ fn add_to_plan(plan: &mut WarmPlan, source: String, parts: Option<std::collectio
 /// (`*.gltf` / `*.glb`) or a folder of them, every material. Paths inside scenes and palettes are relative to `root`.
 pub fn plan_warm(root: &std::path::Path, item: &std::path::Path, plan: &mut WarmPlan) -> Result<(), String> {
     let relative = |path: &std::path::Path| path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-    if item.is_dir() {
-        for entry in std::fs::read_dir(item).map_err(|e| format!("{}: {e}", item.display()))?.flatten() {
-            let path = entry.path();
-            if path.is_dir() || path.extension().is_some_and(|e| e == "gltf" || e == "glb") {
+    if somnium_vfs::is_dir(item) {
+        for path in somnium_vfs::read_dir(item).map_err(|e| format!("{}: {e}", item.display()))? {
+            if somnium_vfs::is_dir(&path) || path.extension().is_some_and(|e| e == "gltf" || e == "glb") {
                 plan_warm(root, &path, plan)?;
             }
         }

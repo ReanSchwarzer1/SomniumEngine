@@ -3864,6 +3864,7 @@ dependencies = [
  "somnium_anim",
  "somnium_ecs",
  "somnium_jobs",
+ "somnium_vfs",
  "thiserror 2.0.18",
  "tracing",
  "ureq",
@@ -3884,6 +3885,7 @@ version = "0.1.0"
 dependencies = [
  "glam 0.29.3",
  "kira",
+ "somnium_vfs",
  "thiserror 2.0.18",
 ]
 
@@ -3935,6 +3937,7 @@ dependencies = [
  "somnium_script_luau",
  "somnium_story",
  "somnium_ui",
+ "somnium_vfs",
  "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
@@ -4005,6 +4008,7 @@ dependencies = [
  "somnium_ecs",
  "somnium_shader",
  "somnium_ui",
+ "somnium_vfs",
  "tracing",
  "wgpu",
  "wgpu-ffx",
@@ -4069,6 +4073,13 @@ dependencies = [
  "unicode-bidi",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "somnium_vfs"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

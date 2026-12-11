@@ -162,8 +162,11 @@ fn agx(color_in: vec3<f32>) -> vec3<f32> {
     color = AGX_OUTSET * color;
 
     // AgX emits display-encoded values, but this pass writes to an sRGB target
-    // that applies its own encode. Undo AgX's so the two do not compound.
-    return clamp(pow(max(color, vec3(0.0)), vec3(2.2)), vec3(0.0), vec3(1.0));
+    // that applies its own encode. Undo AgX's with the target's own curve so the
+    // two do not compound: a 2.2 power left the darkest tenth up to half under
+    // AgX's toe (12 Nov, "I can hardly see anything").
+    let d = clamp(color, vec3(0.0), vec3(1.0));
+    return select(pow((d + 0.055) / 1.055, vec3(2.4)), d / 12.92, d <= vec3(0.04045));
 }
 
 /// Plain Reinhard, kept as a neutral reference point for comparisons.
@@ -212,7 +215,15 @@ fn apply_grading(c_in: vec3<f32>) -> vec3<f32> {
     // it darkens shadows and lifts highlights instead of just brightening
     // everything.
     const MIDDLE_GREY: f32 = 0.18;
-    c = (c - MIDDLE_GREY) * pp.contrast + MIDDLE_GREY;
+    if pp.contrast > 1.0 {
+        // These are linear values: below the pivot, contrast works in stops. A
+        // linear pivot there subtracted (contrast - 1) * 0.18 and turned 3 to 4
+        // stops under middle grey to black (12 Nov: dark is not black).
+        let shadows = MIDDLE_GREY * pow(max(c, vec3<f32>(0.0)) / MIDDLE_GREY, vec3<f32>(pp.contrast));
+        c = select((c - MIDDLE_GREY) * pp.contrast + MIDDLE_GREY, shadows, c < vec3<f32>(MIDDLE_GREY));
+    } else {
+        c = (c - MIDDLE_GREY) * pp.contrast + MIDDLE_GREY;
+    }
 
     let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     c = mix(vec3<f32>(luma), c, pp.saturation);

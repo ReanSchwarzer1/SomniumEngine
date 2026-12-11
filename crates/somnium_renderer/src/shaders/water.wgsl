@@ -1,3 +1,4 @@
+//!include "spot_cookie.wgsl"
 // Somnium Engine — finite lake surface and physically coherent optics (IV-D/E).
 //
 // Gerstner dispersion/query parity follows the published GPU Gems water pattern;
@@ -130,6 +131,43 @@ struct VirtualShadowParams {
 @group(0) @binding(15) var volumetrics: texture_3d<f32>;
 @group(0) @binding(16) var volumetric_sampler: sampler;
 @group(0) @binding(17) var<uniform> volumetric_range: vec4<f32>;
+
+// The clustered local lights, as `global_pool.wgsl` declares them and the glass pass reads them. A lamp or the
+// torch on still water is a highlight; without these the pass knew only the sun and the moon, and a trough under
+// a lantern lay black (TSF release 1.0, 11 Dec 2026).
+struct GpuLocalLight {
+    position_ws: vec3<f32>,
+    range: f32,
+    color: vec3<f32>,
+    light_type: u32,
+    direction_ws: vec3<f32>,
+    spot_cos_outer: f32,
+    spot_cos_inner: f32,
+    radius: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+struct ClusterOffset {
+    offset: u32,
+    count: u32,
+}
+
+struct ClusterParams {
+    grid_width: u32,
+    grid_height: u32,
+    num_slices: u32,
+    tile_size: u32,
+    near: f32,
+    far: f32,
+    shading_mode: u32,
+    num_local_lights: u32,
+}
+
+@group(0) @binding(18) var<storage, read> local_lights: array<GpuLocalLight>;
+@group(0) @binding(19) var<storage, read> light_index_list: array<u32>;
+@group(0) @binding(20) var<storage, read> cluster_offsets: array<ClusterOffset>;
+@group(0) @binding(21) var<storage, read> cluster_params: ClusterParams;
 
 /// Fog between the camera and the water surface. Water draws after shading
 /// fogged everything else, so without this a pond in mist reads as a black
@@ -624,6 +662,84 @@ fn ocean_specular(
     return radiance * fresnel * distribution * geometry / (4.0 * ndotv + 0.1);
 }
 
+/// What the lamps round a point of the surface add.
+struct LampLight {
+    /// Their highlight on the water.
+    specular: vec3<f32>,
+    /// Their plain diffuse light (over pi), which only foam shows.
+    diffuse: vec3<f32>,
+}
+
+/// The lamps' light on the surface: the sun's highlight model for each lamp in this pixel's cluster, the lobe
+/// widened by the emitter's size as seen from here (a bulb a metre off is a soft glint, not one aliased pixel) with
+/// its energy kept. Unshadowed, as on glass. `volumetric_range.z` is the A/B rail: water as it was.
+fn lamp_light(n: vec3<f32>, v: vec3<f32>, world_pos: vec3<f32>, pixel: vec2<f32>, roughness: f32, fresnel: f32) -> LampLight {
+    var lamps = LampLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    if cluster_params.num_local_lights == 0u || volumetric_range.z > 0.5 {
+        return lamps;
+    }
+    // The light grid's own depth slicing (`shading.wgsl` `compute_depth_slice`).
+    let view_depth = max(-(view.view_matrix * vec4<f32>(world_pos, 1.0)).z, 0.0);
+    var slice = 0u;
+    if view_depth >= cluster_params.far {
+        slice = cluster_params.num_slices - 1u;
+    } else if view_depth > cluster_params.near {
+        slice = min(
+            u32(f32(cluster_params.num_slices) * log(view_depth / cluster_params.near)
+                / log(cluster_params.far / cluster_params.near)),
+            cluster_params.num_slices - 1u);
+    }
+    let tile = vec2<u32>(pixel) / vec2<u32>(cluster_params.tile_size);
+    let cluster = cluster_offsets[min(tile.x, cluster_params.grid_width - 1u)
+        + min(tile.y, cluster_params.grid_height - 1u) * cluster_params.grid_width
+        + slice * cluster_params.grid_width * cluster_params.grid_height];
+    for (var i = 0u; i < cluster.count; i++) {
+        let ll = local_lights[light_index_list[cluster.offset + i]];
+        var to_light = ll.position_ws - world_pos;
+        var size = max(ll.radius, 0.02);
+        if ll.light_type == 4u {
+            // A tube: the nearest point of its axis.
+            let axis = normalize(ll.direction_ws);
+            let along = clamp(dot(world_pos - ll.position_ws, axis), -ll._pad1, ll._pad1);
+            to_light = ll.position_ws + axis * along - world_pos;
+        } else if ll.light_type == 2u {
+            size = sqrt(max(ll._pad1 * ll._pad2, 0.0025));
+        }
+        let dist = length(to_light);
+        if dist > ll.range || dist < 1.0e-4 {
+            continue;
+        }
+        let l = to_light / dist;
+        let ratio = dist / ll.range;
+        let window = saturate(1.0 - ratio * ratio * ratio * ratio);
+        var atten = window * window / max(dist * dist, 0.0064);
+        if ll.light_type == 1u {
+            atten *= spot_shape(ll.direction_ws, -l, ll.spot_cos_outer, ll.spot_cos_inner, ll._pad2);
+        } else if ll.light_type == 2u || ll.light_type == 3u {
+            // Panels and discs emit from one face.
+            atten *= saturate(dot(-l, normalize(ll.direction_ws)) * 4.0);
+        }
+        let n_dot_l = dot(n, l);
+        if n_dot_l <= 0.0 || atten <= 0.0 {
+            continue;
+        }
+        let radiance = ll.color * atten;
+        let lobe = clamp(roughness + size / (2.0 * dist), 0.04, 1.0);
+        let widen = (roughness * roughness) / (lobe * lobe);
+        lamps.diffuse += radiance * n_dot_l / PI;
+        // Capped as the glass pass caps its own, so a grazing glint cannot become a firefly under the upscaler.
+        lamps.specular += radiance * min(ocean_specular(n, v, l, vec3<f32>(1.0), lobe, fresnel).x * widen, 40.0);
+    }
+    return lamps;
+}
+
+/// Foam at a shore is water thrown about, so it takes waves: a body's swell under 5 cm scales it away (the sea keeps
+/// all of it, a pond or a trough almost none). Without this the contact term whitened every pixel of water shallower
+/// than a third of a metre, moving or not. From Sunscar's engine (3440215). `volumetric_range.z`: the A/B rail.
+fn shore_agitation() -> f32 {
+    return select(saturate(material.surface_params.z / 0.05), 1.0, volumetric_range.z > 0.5);
+}
+
 fn hg_phase(g: f32, cos_theta: f32) -> f32 {
     let g2 = g * g;
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5));
@@ -973,7 +1089,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
     let shore_foam = max(
         shore_band * clamp(0.28 + breaker * 0.82 + foam_noise * 0.38, 0.0, 1.0),
         depth_contact * (0.62 + foam_noise * 0.28),
-    );
+    ) * shore_agitation();
     // Whitecap coverage. The 0.75 scale and the distance fade are the
     // reference's: foam is a thin film that stops resolving long before the
     // waves carrying it do, so it has to disappear faster than the geometry.
@@ -1087,11 +1203,13 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
     // whitecap is air and droplets, and nothing below it reaches the eye.
     let sun_ndotl = max(dot(n, sun_l), 0.0);
     let moon_ndotl = max(dot(n, moon_l), 0.0);
+    let lamps = lamp_light(n, v, input.world_position, input.clip_pos.xy, base_roughness, fresnel_scalar);
     let foam_response = foam_color
-        * (env_up + (light.color * shadow * sun_ndotl + moon_color * moon_ndotl) / PI);
+        * (env_up + (light.color * shadow * sun_ndotl + moon_color * moon_ndotl) / PI + lamps.diffuse);
 
     let direct = ocean_specular(n, v, sun_l, light.color * shadow, base_roughness, fresnel_scalar)
-        + ocean_specular(n, v, moon_l, moon_color, base_roughness, fresnel_scalar);
+        + ocean_specular(n, v, moon_l, moon_color, base_roughness, fresnel_scalar)
+        + lamps.specular;
 
     let final_color = mix(below_surface, foam_response, foam_amount) * submerged
         + reflected * reflectance
@@ -1211,7 +1329,7 @@ fn fs_prepass(input: VertexOutput, @builtin(front_facing) front_facing: bool) ->
     let shore_foam = max(
         shore_band * clamp(0.28 + breaker * 0.82 + foam_noise * 0.38, 0.0, 1.0),
         depth_contact * (0.62 + foam_noise * 0.28),
-    );
+    ) * shore_agitation();
     let crest_foam = smoothstep(0.0, 1.0, spectrum.a * 0.75)
         * exp(-water_view_depth * 0.0075)
         * smoothstep(0.5, 2.0, authored_depth);

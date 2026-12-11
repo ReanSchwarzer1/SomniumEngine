@@ -321,7 +321,7 @@ impl FsrPass {
             dilated_motion_vectors: gpu.dilated_motion_vectors.clone(),
             reconstructed_previous_depth: gpu.reconstructed_previous_depth.clone(),
             output: gpu.compressed.clone(),
-            jitter_offset: jitter,
+            jitter_offset: jitter_told(jitter),
             // Velocity is `prev_uv - current_uv`: motion from current to
             // previous, which is what FSR wants. Scale UV → pixels.
             motion_vector_scale: [gpu.render_size[0] as f32, gpu.render_size[1] as f32],
@@ -470,6 +470,19 @@ fn alloc_gpu(
         upscale_size: upscale,
         frame_index: 0,
     }
+}
+
+/// The jitter FSR is told, for the Halton offset `jitter_ndc` put in the projection. FSR reads its offset as how far
+/// the picture moved, in render pixels, +X right and +Y down (AMD's notes: `translate(2x/w, -2y/h) * projection`).
+/// `jitter_ndc` adds those two numbers to the projection's z axis instead, and on a right-handed perspective (clip
+/// w = -z) that moves the picture the other way, so FSR is told the negative. Told the same sign it laid each frame's
+/// samples on the wrong side of their pixels and resolved nothing: at a 0.67 render scale a still page kept exactly
+/// what a bilinear stretch of one frame keeps (measured 11 December 2026, RELEASE_1_0_RENDER.md job 3).
+fn jitter_told(halton: [f32; 2]) -> [f32; 2] {
+    if crate::renderer::jitter_sign_as_it_was() {
+        return halton;
+    }
+    [-halton[0], -halton[1]]
 }
 
 fn fov_y_from_proj(proj: glam::Mat4) -> f32 {

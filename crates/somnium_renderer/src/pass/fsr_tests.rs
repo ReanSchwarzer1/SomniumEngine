@@ -322,3 +322,24 @@ fn fsr_backend_accepts_dynamic_masks_and_resize() {
         }
     }
 }
+
+/// FSR is told how far the jittered projection really moved the picture, in render pixels with +Y down.
+#[test]
+fn fsr_is_told_the_way_the_projection_moved_the_picture() {
+    let (w, h) = (1286.0_f32, 724.0_f32);
+    let proj = glam::Mat4::perspective_rh(1.0, w / h, 0.1, 500.0);
+    let point = glam::Vec4::new(0.7, -0.4, -6.0, 1.0);
+    let pixel = |m: glam::Mat4| {
+        let clip = m * point;
+        glam::Vec2::new((clip.x / clip.w * 0.5 + 0.5) * w, (0.5 - clip.y / clip.w * 0.5) * h)
+    };
+    for halton in [[0.31_f32, -0.22_f32], [-0.5, 0.5], [0.07, 0.4]] {
+        // As `jitter_ndc` and `SomniumRenderer::set_view` put it in the projection.
+        let mut jittered = proj;
+        jittered.z_axis.x += halton[0] * 2.0 / w;
+        jittered.z_axis.y += -halton[1] * 2.0 / h;
+        let moved = pixel(jittered) - pixel(proj);
+        let told = super::jitter_told(halton);
+        assert!((moved - glam::Vec2::from(told)).length() < 1e-3, "moved {moved:?}, told {told:?}");
+    }
+}

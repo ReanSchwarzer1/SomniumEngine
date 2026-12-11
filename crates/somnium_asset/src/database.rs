@@ -404,7 +404,8 @@ impl AssetDb {
         scan_dir(&root, &root, &old, &mut next, &mut records)?;
         let _ = fs::create_dir_all(&state_dir);
         if let Ok(bytes) = serde_json::to_vec_pretty(&next) {
-            let _ = fs::write(&index_path, bytes);
+            // Written whole: the index is shared by hard-linked game folders and copies, and rewritten by tests.
+            let _ = crate::write_atomic(&index_path, &bytes);
         }
         records.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         let by_id = records
@@ -418,6 +419,89 @@ impl AssetDb {
             by_id: Arc::new(by_id),
         })
     }
+
+    /// The inventory for a game running as a player. A packed copy keeps its
+    /// content in pack files, where a walk of the disk finds nothing and every
+    /// `.sommat` material, decal, paint layer and particle texture would then
+    /// fail to resolve without a word. So this lists through the packs layer:
+    /// packed and loose files alike, with the ids, paths, names and kinds
+    /// `scan` gives them.
+    ///
+    /// Nothing is opened. A player only resolves an `AssetId` to a path, so
+    /// there is no content hash, no dimensions, triangle count or doc line
+    /// (those are the drawer's), and the fingerprint index beside the content
+    /// is neither read nor written.
+    pub fn scan_player(root: impl AsRef<Path>) -> Result<AssetDbSnapshot, String> {
+        let root = root.as_ref().to_path_buf();
+        let mut records = Vec::new();
+        scan_player_dir(&root, &root, &mut records)?;
+        records.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        let by_id = records
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.id, index))
+            .collect();
+        Ok(AssetDbSnapshot {
+            root,
+            records: records.into(),
+            by_id: Arc::new(by_id),
+        })
+    }
+}
+
+fn scan_player_dir(root: &Path, dir: &Path, out: &mut Vec<AssetRecord>) -> Result<(), String> {
+    let entries =
+        somnium_vfs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    for path in entries {
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if name.starts_with('.') || name.eq_ignore_ascii_case("bc7") {
+            continue;
+        }
+        let is_dir = somnium_vfs::is_dir(&path);
+        // Neither a folder nor a file with a length: `scan` skips an entry it
+        // cannot stat, and so does this.
+        let bytes = if is_dir {
+            0
+        } else {
+            match somnium_vfs::len(&path) {
+                Some(bytes) => bytes,
+                None => continue,
+            }
+        };
+        let relative_path = normalise_relative(path.strip_prefix(root).unwrap_or(&path));
+        let parent = path
+            .parent()
+            .and_then(|p| p.strip_prefix(root).ok())
+            .map(normalise_relative)
+            .unwrap_or_default();
+        let modified_unix_ms = somnium_vfs::modified(&path)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| {
+                duration.as_millis().min(u128::from(u64::MAX)) as u64
+            });
+        out.push(AssetRecord {
+            id: AssetId::from_relative_path(&relative_path),
+            relative_path,
+            absolute_path: path.clone(),
+            name,
+            parent,
+            kind: classify(&path, is_dir),
+            metadata: AssetMetadata {
+                bytes,
+                modified_unix_ms,
+                ..Default::default()
+            },
+        });
+        if is_dir {
+            scan_player_dir(root, &path, out)?;
+        }
+    }
+    Ok(())
 }
 
 fn scan_dir(
@@ -700,5 +784,100 @@ mod tests {
         assert!(gate.stage(complete.clone()).is_none());
         assert!(gate.stage(complete).is_some());
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A packed copy has no loose content to walk. The player's scan must give
+    /// the files in its packs the ids and paths the same files have loose, or
+    /// every authored material in the game stops resolving.
+    #[test]
+    fn a_player_scan_finds_packed_files_as_scan_finds_them_loose() {
+        let loose = fixture();
+        fs::create_dir_all(loose.join("textures/bc7")).unwrap();
+        fs::write(loose.join("textures/bc7/rock.bc7"), b"a cooked texture").unwrap();
+        fs::write(loose.join(".hidden.json"), b"{}").unwrap();
+        let pack = loose.with_extension("pak");
+        let files: Vec<(String, PathBuf)> = [
+            "textures/rock.png",
+            "textures/bc7/rock.bc7",
+            "models/ship.glb",
+            "boot.luau",
+            ".hidden.json",
+        ]
+        .iter()
+        .map(|name| ((*name).to_string(), loose.join(name)))
+        .collect();
+        somnium_vfs::write_pack(&pack, &files).unwrap();
+        // The copy as shipped: an empty folder, and everything in the pack.
+        let copy = loose.with_extension("copy");
+        let _ = fs::remove_dir_all(&copy);
+        fs::create_dir_all(&copy).unwrap();
+        assert_eq!(somnium_vfs::mount(&copy, &[pack.clone()]).unwrap(), 5);
+
+        let from_disk = AssetDb::scan(&loose).unwrap();
+        let from_packs = AssetDb::scan_player(&copy).unwrap();
+        let rows = |db: &AssetDbSnapshot| -> Vec<_> {
+            db.records()
+                .iter()
+                .map(|row| {
+                    (
+                        row.id,
+                        row.relative_path.clone(),
+                        row.absolute_path
+                            .strip_prefix(db.root())
+                            .unwrap()
+                            .to_path_buf(),
+                        row.name.clone(),
+                        row.parent.clone(),
+                        row.kind,
+                        row.metadata.bytes,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(rows(&from_packs), rows(&from_disk));
+        let paths: Vec<&str> = from_packs
+            .records()
+            .iter()
+            .map(|row| row.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["boot.luau", "models", "models/ship.glb", "textures", "textures/rock.png"],
+            "dot-names and the bc7 cache are skipped as scan skips them"
+        );
+        let rock = from_packs
+            .get(AssetId::from_relative_path("Textures/Rock.png"))
+            .unwrap();
+        assert_eq!(rock.absolute_path, copy.join("textures").join("rock.png"));
+        assert_eq!(
+            somnium_vfs::read(&rock.absolute_path).unwrap(),
+            b"not an image",
+            "the path a record gives is one the packs layer reads"
+        );
+        assert!(
+            from_packs.records().iter().all(|row| {
+                row.metadata.content_hash.is_empty()
+                    && row.metadata.dimensions.is_none()
+                    && row.metadata.triangles.is_none()
+                    && row.metadata.doc_line.is_none()
+            }),
+            "nothing is opened for a player"
+        );
+        assert!(
+            !copy.join(".somnium").exists(),
+            "and no index is written beside the content"
+        );
+
+        // A file left loose beside the packs is listed with them.
+        fs::write(copy.join("extra.json"), b"{}").unwrap();
+        let both = AssetDb::scan_player(&copy).unwrap();
+        assert!(both.get(AssetId::from_relative_path("extra.json")).is_some());
+        assert_eq!(both.records().len(), from_packs.records().len() + 1);
+
+        // Mounting nothing for the copy lets go of the pack file.
+        somnium_vfs::mount(&copy, &[]).unwrap();
+        let _ = fs::remove_file(pack);
+        let _ = fs::remove_dir_all(copy);
+        let _ = fs::remove_dir_all(loose);
     }
 }

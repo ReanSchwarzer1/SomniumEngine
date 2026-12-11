@@ -41,6 +41,26 @@ mod tests {
         assert!(asset.masked_indices(0, &["tip"]).len() < asset.scene.meshes[0].indices.len());
         assert_eq!(asset.masked_indices(0, &[]), asset.scene.meshes[0].indices);
     }
+
+    /// The same model read out of a mounted pack, with nothing of it on the disk, gives the same skeleton and clips.
+    #[test]
+    fn a_rig_only_a_pack_holds_loads_with_its_clips() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/animation_demo.gltf");
+        let root = std::env::temp_dir().join(format!("somnium-packed-rig-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pack = root.join("content.pak");
+        somnium_vfs::write_pack(&pack, &[("assets/rig/demo.gltf".to_owned(), fixture.clone())]).unwrap();
+        let copy = root.join("copy");
+        somnium_vfs::mount(&copy, &[pack]).unwrap();
+        let loose = AnimatedAsset::load(&fixture).unwrap();
+        let packed = AnimatedAsset::load(&copy.join("assets/rig/demo.gltf")).unwrap();
+        assert_eq!(packed.skeleton.len(), loose.skeleton.len());
+        assert_eq!(packed.clips.keys().collect::<Vec<_>>(), loose.clips.keys().collect::<Vec<_>>());
+        assert_eq!(packed.clips["Bend"].duration(), loose.clips["Bend"].duration());
+        assert_eq!(packed.scene.meshes[0].indices, loose.scene.meshes[0].indices);
+        assert_eq!(packed.joint("tip"), loose.joint("tip"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 pub struct AnimatedAsset {
@@ -52,15 +72,14 @@ pub struct AnimatedAsset {
 
 impl AnimatedAsset {
     pub fn load(path: &Path) -> Result<Self, AssetError> {
-        let scene = crate::load_gltf(path).map_err(AssetError::Invalid)?;
+        // One read and one parse: the clips below come out of the document and buffers the scene was built from.
+        let (scene, document, buffers) = crate::load_gltf_parsed(path, None).map_err(AssetError::Invalid)?;
         if scene.skeletons.len() != 1 {
             return Err(AssetError::Invalid(
                 "animated asset needs exactly one skeleton".into(),
             ));
         }
         let skeleton = scene.skeletons[0].clone();
-        let (document, buffers, _) =
-            gltf::import(path).map_err(|e| AssetError::Invalid(e.to_string()))?;
         let mut joints = BTreeMap::new();
         for (index, node) in document
             .skins()

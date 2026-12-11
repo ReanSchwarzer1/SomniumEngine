@@ -121,15 +121,16 @@ pub(super) fn save_instances(
 
 pub(super) fn load_instances(terrain_path: &str) -> Result<Vec<PaintedFoliage>, String> {
     let path = format!("{terrain_path}.foliage.json");
-    match std::fs::metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("read foliage sidecar: {e}")),
-        Ok(meta) if meta.len() > 64 * 1024 * 1024 => {
-            return Err("foliage sidecar exceeds 64 MiB".into());
-        }
-        Ok(_) => {}
+    if somnium_vfs::len(&path).is_some_and(|len| len > 64 * 1024 * 1024) {
+        return Err("foliage sidecar exceeds 64 MiB".into());
     }
-    decode_instances(&std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?)
+    // A terrain nobody painted on has no sidecar, in a pack or on the disk. Any other failure is an error, so a
+    // sidecar that is there but unreadable never loads as an unpainted terrain.
+    match somnium_vfs::read(&path) {
+        Ok(bytes) => decode_instances(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read {path}: {e}")),
+    }
 }
 
 #[cfg(test)]

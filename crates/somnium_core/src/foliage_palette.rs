@@ -196,15 +196,16 @@ pub(crate) fn load(
         return Ok(BTreeMap::new());
     };
     let path = config.content_root.join("foliage.palette.json");
-    if !path.exists() {
+    // The palette and every model it names may be in a packed copy's packs: all four checks go the same way.
+    if !somnium_vfs::exists(&path) {
         return Ok(BTreeMap::new());
     }
     let project = crate::authoring::project::ProjectPaths::open(root)?;
-    let mut entries = parse(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    let mut entries = parse(&somnium_vfs::read(path).map_err(|e| e.to_string())?)?;
     for entry in entries.values_mut() {
         if let Some(lod) = &mut entry.lod {
             lod.source = project.resolve(&lod.source)?;
-            if !lod.source.is_file() {
+            if !somnium_vfs::is_file(&lod.source) {
                 return Err(format!(
                     "foliage LOD source missing: {}",
                     lod.source.display()
@@ -212,7 +213,7 @@ pub(crate) fn load(
             }
         }
         entry.source = project.resolve(&entry.source)?;
-        if !entry.source.is_file() {
+        if !somnium_vfs::is_file(&entry.source) {
             return Err(format!(
                 "foliage source missing: {}",
                 entry.source.display()

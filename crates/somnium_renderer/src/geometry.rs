@@ -35,15 +35,6 @@ pub const MESH_SDF_BRICK: u32 = 16;
 /// the clipmap is 64³ so extra triangles past this do not change the look.
 const MESH_SDF_TRI_CAP: usize = 1024;
 
-/// A freed region of the global buffers, reusable by pooled uploads.
-#[derive(Debug, Clone, Copy)]
-struct FreeBlock {
-    vertex_offset: u32,
-    vertex_capacity: u32,
-    index_offset: u32,
-    index_capacity: u32,
-}
-
 /// Vertex pool size we ask for.
 ///
 /// Raised from 64 MB in Phase 17E: a single photoscanned tree runs to millions
@@ -74,11 +65,10 @@ pub struct GeometryPool {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
 
-    // Bump allocator for static meshes (Phase 7), plus a first-fit free list
-    // for dynamic meshes that are freed and reallocated (Phase 14 voxel chunks).
+    // Bump allocator for static and pooled meshes, with the free span lists
+    // below for what is given back (both kinds share them).
     next_vertex: u32,
     next_index: u32,
-    free_blocks: Vec<FreeBlock>,
 
     /// Local-space bounding box per mesh, keyed by `vertex_offset` (Phase 15B).
     ///
@@ -86,7 +76,7 @@ pub struct GeometryPool {
     /// vertex offset means existing `DrawCommand` call sites need no changes —
     /// the renderer looks the box up when it builds the cull buffer, and a draw
     /// with no entry is simply never culled.
-    aabbs: std::collections::HashMap<u32, ([f32; 3], [f32; 3])>,
+    aabbs: crate::fast_hash::FastMap<u32, ([f32; 3], [f32; 3])>,
 
     /// Phase 15D: per-mesh clusters, keyed by `vertex_offset` like `aabbs`.
     ///
@@ -94,13 +84,13 @@ pub struct GeometryPool {
     /// which are remeshed continuously as the camera moves — paying the sort on
     /// every remesh would cost more than the culling saves, and a chunk is
     /// already small enough to cull as a unit.
-    meshlets: std::collections::HashMap<u32, Vec<crate::meshlet::Meshlet>>,
+    meshlets: crate::fast_hash::FastMap<u32, Vec<crate::meshlet::Meshlet>>,
     /// Bumped whenever any mesh's bounds or clusters change, so a cache of
     /// cull data built from them knows to rebuild.
     bounds_revision: u64,
 
     /// Packed unsigned triangle SDF per static mesh (Phase 24P).
-    sdf_bricks: std::collections::HashMap<u32, std::sync::Arc<MeshSdfBrick>>,
+    sdf_bricks: crate::fast_hash::FastMap<u32, std::sync::Arc<MeshSdfBrick>>,
 
     /// Reserved vertex spans, `offset -> capacity` (Phase 25A-2).
     ///
@@ -187,11 +177,10 @@ impl GeometryPool {
             index_buffer,
             next_vertex: 0,
             next_index: 0,
-            free_blocks: Vec::new(),
-            aabbs: std::collections::HashMap::new(),
-            meshlets: std::collections::HashMap::new(),
+            aabbs: Default::default(),
+            meshlets: Default::default(),
             bounds_revision: 0,
-            sdf_bricks: std::collections::HashMap::new(),
+            sdf_bricks: Default::default(),
             vertex_spans: std::collections::HashMap::new(),
             index_spans: std::collections::HashMap::new(),
             free_vertex_spans: Vec::new(),
@@ -293,8 +282,8 @@ impl GeometryPool {
         self.meshlets.values().map(|m| m.len()).sum()
     }
 
-    /// Upload a dynamic mesh, reusing a freed block when one is big enough
-    /// (first-fit). Pair with [`GeometryPool::free_mesh`] — used by the Phase
+    /// Upload a dynamic mesh into freed space when some fits, else at the top of
+    /// the pool. Pair with [`GeometryPool::free_mesh`] — used by the Phase
     /// 14 voxel chunks, which are remeshed and despawned continuously.
     pub fn upload_mesh_pooled(
         &mut self,
@@ -307,40 +296,35 @@ impl GeometryPool {
         let v_count = vertices.len() as u32;
         let i_count = indices.len() as u32;
 
-        let reuse = self
-            .free_blocks
-            .iter()
-            .position(|b| b.vertex_capacity >= v_count && b.index_capacity >= i_count);
-
-        if reuse.is_none() {
-            if let Some(empty) = self.reject_if_full(vertices.len(), indices.len(), material_id) {
-                return empty;
-            }
-        }
-        let alloc = if let Some(slot) = reuse {
-            let block = self.free_blocks.swap_remove(slot);
-            MeshAllocation {
-                vertex_offset: block.vertex_offset,
-                vertex_count: v_count,
-                index_offset: block.index_offset,
-                index_count: i_count,
+        // Pooled meshes take and give back space on the same free span lists as static uploads, so a freed mesh
+        // merges with its neighbours and lowers the high-water mark. The old first-fit block list kept each block
+        // whole at its first size: a posed copy (no indices) took a body's block, the body then took fresh space, and
+        // the pool grew about 21 MB with every Echo Gardens visit (release101 MEMORY.md).
+        let Some((vertex_offset, index_offset)) = self.allocate_static(v_count, i_count) else {
+            tracing::error!(
+                "geometry pool full: pooled mesh of {v_count} vertices / {i_count} indices does not fit the \
+                 {:.0}/{:.0} MB pool. Mesh skipped.",
+                self.vertex_bytes as f64 / 1048576.0,
+                self.index_bytes as f64 / 1048576.0,
+            );
+            return MeshAllocation {
+                vertex_offset: 0,
+                vertex_count: 0,
+                index_offset: 0,
+                index_count: 0,
                 material_id,
-                vertex_capacity: block.vertex_capacity,
-                index_capacity: block.index_capacity,
-            }
-        } else {
-            let alloc = MeshAllocation {
-                vertex_offset: self.next_vertex,
-                vertex_count: v_count,
-                index_offset: self.next_index,
-                index_count: i_count,
-                material_id,
-                vertex_capacity: v_count,
-                index_capacity: i_count,
+                vertex_capacity: 0,
+                index_capacity: 0,
             };
-            self.next_vertex += v_count;
-            self.next_index += i_count;
-            alloc
+        };
+        let alloc = MeshAllocation {
+            vertex_offset,
+            vertex_count: v_count,
+            index_offset,
+            index_count: i_count,
+            material_id,
+            vertex_capacity: v_count,
+            index_capacity: i_count,
         };
 
         self.write_mesh(queue, &alloc, vertices, indices);
@@ -565,52 +549,12 @@ impl GeometryPool {
         self.aabbs.remove(&alloc.vertex_offset);
         self.meshlets.remove(&alloc.vertex_offset);
         self.bounds_revision += 1;
-        self.free_blocks.push(FreeBlock {
-            vertex_offset: alloc.vertex_offset,
-            vertex_capacity: alloc.vertex_capacity,
-            index_offset: alloc.index_offset,
-            index_capacity: alloc.index_capacity,
-        });
-    }
-
-    /// Refuse an upload that would not fit, returning an empty allocation.
-    ///
-    /// The pool is a bump allocator writing at `offset * stride`, so an
-    /// oversized mesh would run off the end of the buffer. wgpu rejects the
-    /// write, but the allocation counters have already moved — every later mesh
-    /// then reads from the wrong place, which shows up as geometry stretched
-    /// between unrelated parts of the scene rather than as an error.
-    ///
-    /// An empty allocation draws nothing, so one mesh goes missing instead of
-    /// the rest of the scene being corrupted.
-    fn reject_if_full(
-        &self,
-        vertex_count: usize,
-        index_count: usize,
-        material_id: u32,
-    ) -> Option<MeshAllocation> {
-        let v_end =
-            (self.next_vertex as u64 + vertex_count as u64) * std::mem::size_of::<Vertex>() as u64;
-        let i_end = (self.next_index as u64 + index_count as u64) * 4;
-        if v_end <= self.vertex_bytes && i_end <= self.index_bytes {
-            return None;
+        if alloc.vertex_capacity > 0 {
+            release_span(&mut self.free_vertex_spans, &mut self.next_vertex, alloc.vertex_offset, alloc.vertex_capacity);
         }
-        tracing::error!(
-            "geometry pool full: mesh of {vertex_count} vertices / {index_count} indices              needs {:.1} MB vertex and {:.1} MB index, pool holds {:.0}/{:.0} MB.              Mesh skipped.",
-            v_end as f64 / 1048576.0,
-            i_end as f64 / 1048576.0,
-            self.vertex_bytes as f64 / 1048576.0,
-            self.index_bytes as f64 / 1048576.0,
-        );
-        Some(MeshAllocation {
-            vertex_offset: 0,
-            vertex_count: 0,
-            index_offset: 0,
-            index_count: 0,
-            material_id,
-            vertex_capacity: 0,
-            index_capacity: 0,
-        })
+        if alloc.index_capacity > 0 {
+            release_span(&mut self.free_index_spans, &mut self.next_index, alloc.index_offset, alloc.index_capacity);
+        }
     }
 
     /// Changes whenever any mesh's bounds or clusters do.
@@ -974,6 +918,32 @@ mod tests {
     }
 
     // ── Rewritable spans (Phase 25A-2) ──────────────────────────────────────
+
+    #[test]
+    fn a_body_and_its_posed_copy_spawned_again_and_again_take_no_new_space() {
+        // What `upload_mesh_pooled` and `free_mesh` now do: vertices and indices from their own span lists, given back
+        // merged. A body (vertices and indices) and its posed copy (vertices only), freed in despawn order, three
+        // times over, with a second smaller body: the pool's tops end where they started.
+        let (mut free_v, mut free_i, mut next_v, mut next_i) = (vec![], vec![], 1000u32, 5000u32);
+        let take = |free: &mut Vec<(u32, u32)>, next: &mut u32, n: u32| {
+            take_free_span(free, n).or_else(|| reserve_span(next, n, 4, 1 << 30)).unwrap()
+        };
+        for _ in 0..3 {
+            let mut live = vec![];
+            for (v, i) in [(300u32, 900u32), (120, 360)] {
+                let body = (take(&mut free_v, &mut next_v, v), v, take(&mut free_i, &mut next_i, i), i);
+                let posed = (take(&mut free_v, &mut next_v, v), v);
+                live.push((body, posed));
+            }
+            for (body, posed) in live {
+                release_span(&mut free_v, &mut next_v, posed.0, posed.1);
+                release_span(&mut free_v, &mut next_v, body.0, body.1);
+                release_span(&mut free_i, &mut next_i, body.2, body.3);
+            }
+            assert_eq!((next_v, next_i), (1000, 5000), "everything given back lowers the tops again");
+            assert!(free_v.is_empty() && free_i.is_empty());
+        }
+    }
 
     #[test]
     fn spans_are_handed_out_back_to_back() {

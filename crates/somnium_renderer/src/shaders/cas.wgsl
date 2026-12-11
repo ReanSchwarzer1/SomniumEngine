@@ -22,12 +22,17 @@
 //
 // # Reference
 //
-// `SpartanEngine-master/data/shaders/amd_fidelity_fx/` — `cas.hlsl` and the
-// `CasFilter` no-scaling path in `ffx_cas.h` (AMD FidelityFX CAS, MIT).
-// Spartan compiles it with neither `CAS_BETTER_DIAGONALS` nor `CAS_SLOW`, so
-// this follows the same configuration: a cross-shaped soft min/max and the
-// green channel's weight applied to all three, which is AMD's own default and
-// what the header's dead-code comment is written around.
+// The filter derives from AMD FidelityFX Contrast Adaptive Sharpening: the
+// `CasFilter` no-scaling path of AMD's `ffx_cas.h` (Copyright Advanced Micro
+// Devices, Inc.; MIT licence, whose text ships in the game's
+// THIRD-PARTY-NOTICES.txt under "AMD FidelityFX CAS and SPD"). It is AMD's
+// default configuration, neither `CAS_BETTER_DIAGONALS` nor `CAS_SLOW`: a
+// cross-shaped soft min/max and the green channel's weight applied to all three,
+// which is what the header's dead-code comment is written around. AMD's header
+// was read in the copy another engine bundles; nothing of that
+// engine's own wrapper is used. The pass around the filter (the fullscreen
+// triangle, the clamped fetch, the black-neighbourhood guard, `strength`) is
+// this engine's own.
 //
 // Deliberately **not** ported: `APrxLoRcpF1` / `APrxLoSqrtF1`, AMD's bit-trick
 // approximations of reciprocal and square root. They exist to save cycles on

@@ -58,7 +58,7 @@ pub enum AudioError {
         /// The decoder's own error.
         source: kira::sound::FromFileError,
     },
-    /// A sound file is not on disk.
+    /// A sound file is neither in the game's pack files nor on disk.
     #[error("Sound file not found: {0}")]
     MissingFile(String),
     /// Playback failed.
@@ -94,17 +94,23 @@ impl Sounds {
             self.hits += 1;
             return Ok(data.clone());
         }
-        if !path.exists() {
+        if !somnium_vfs::exists(path) {
             // A distinct error from a decode failure, because the two have
             // different causes: a missing file is usually a typo or a build that
             // did not copy assets, and a decode failure is a bad file. Telling
             // them apart in the log saves the wrong investigation.
             return Err(AudioError::MissingFile(path.display().to_string()));
         }
-        let data = StaticSoundData::from_file(path).map_err(|source| AudioError::LoadError {
-            path: path.display().to_string(),
-            source,
-        })?;
+        // The bytes come through the packs layer, so a sound a packed copy
+        // keeps in a pack file decodes exactly as a loose one does. A read that
+        // fails is the same I/O error `from_file` reported.
+        let data = somnium_vfs::read(path)
+            .map_err(kira::sound::FromFileError::from)
+            .and_then(|bytes| StaticSoundData::from_cursor(std::io::Cursor::new(bytes)))
+            .map_err(|source| AudioError::LoadError {
+                path: path.display().to_string(),
+                source,
+            })?;
         self.misses += 1;
         self.cache.insert(path.to_path_buf(), data.clone());
         Ok(data)
@@ -170,7 +176,8 @@ pub fn spatial_settings(
 
 /// The audio subsystem.
 pub struct AudioEngine {
-    manager: AudioManager,
+    /// `None` with no sound device: the engine runs silent (`AudioEngine::silent`).
+    manager: Option<AudioManager>,
     /// The mixer graph. Public because an options screen drives it directly.
     pub mixer: Mixer,
     /// Decoded sounds.
@@ -199,7 +206,7 @@ impl AudioEngine {
             .map_err(|e| AudioError::PlayError(e.to_string()))?;
         let acoustics = crate::acoustics::Acoustics::new(&mut manager).ok();
         Ok(Self {
-            manager,
+            manager: Some(manager),
             acoustics,
             binaural: false,
             mono: HashMap::new(),
@@ -208,6 +215,29 @@ impl AudioEngine {
             listener: Listener::default(),
             doppler_scale: 0.0,
         })
+    }
+
+    /// An engine with no sound device: every play succeeds and plays nothing. What `new` fails over to, so a
+    /// machine with its audio device off, missing or held by another program still runs the game, silent, instead
+    /// of panicking on the first frame (the window used to unwrap an engine that was never made).
+    #[must_use]
+    pub fn silent() -> Self {
+        Self {
+            manager: None,
+            acoustics: None,
+            binaural: false,
+            mono: HashMap::new(),
+            mixer: Mixer::default(),
+            sounds: Sounds::new(),
+            listener: Listener::default(),
+            doppler_scale: 0.0,
+        }
+    }
+
+    /// Whether this engine has no sound device and plays nothing.
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        self.manager.is_none()
     }
 
     /// Play a one-shot sound on the SFX bus.
@@ -226,9 +256,11 @@ impl AudioEngine {
         settings: SoundSettings,
     ) -> Result<SoundHandle, AudioError> {
         let gain = self.mixer.gain(bus);
+        let Some(manager) = self.manager.as_mut() else {
+            return Ok(SoundHandle::silent());
+        };
         let data = self.sounds.load(path)?;
-        let handle = self
-            .manager
+        let handle = manager
             .play(data.with_settings(kira_settings(&settings, gain)))
             .map_err(|e| AudioError::PlayError(e.to_string()))?;
         Ok(SoundHandle::kira(handle))
@@ -261,7 +293,7 @@ impl AudioEngine {
     ) -> Result<Option<SoundHandle>, AudioError> {
         let spatial = evaluate(&self.listener, emitter, doppler_scale);
         let gain = self.mixer.gain(bus);
-        if spatial.gain <= 1e-4 || gain <= 1e-4 {
+        if spatial.gain <= 1e-4 || gain <= 1e-4 || self.manager.is_none() {
             return Ok(None);
         }
         let data = self.sounds.load(path)?;
@@ -273,12 +305,13 @@ impl AudioEngine {
             let (azimuth, elevation) = crate::hrtf::direction(&self.listener, emitter.position);
             let voice = crate::hrtf::HrtfSoundData { samples, rate, looping: settings.looping, azimuth, elevation,
                 gain: (settings.volume * f64::from(gain) * f64::from(spatial.gain)) as f32, destination };
-            let handle = self.manager.play(voice).map_err(|_| AudioError::PlayError("binaural voice".into()))?;
+            let Some(manager) = self.manager.as_mut() else { return Ok(None) };
+            let handle = manager.play(voice).map_err(|_| AudioError::PlayError("binaural voice".into()))?;
             return Ok(Some(SoundHandle::binaural(handle)));
         }
         let kira_settings = spatial_settings(&settings, gain, &spatial).output_destination(destination);
-        let handle = self
-            .manager
+        let Some(manager) = self.manager.as_mut() else { return Ok(None) };
+        let handle = manager
             .play(data.with_settings(kira_settings))
             .map_err(|e| AudioError::PlayError(e.to_string()))?;
         Ok(Some(SoundHandle::kira(handle)))
@@ -319,6 +352,24 @@ mod tests {
     use super::*;
     use crate::listener::Attenuation;
     use glam::Vec3;
+
+    /// With no sound device the engine runs silent: every kind of play succeeds and plays nothing, without decoding
+    /// the file (which need not even exist), and what it hands back reads as stopped so no caller waits on it.
+    #[test]
+    fn a_silent_engine_plays_nothing_and_never_fails() {
+        let mut audio = AudioEngine::silent();
+        assert!(audio.is_silent());
+        let mut handle = audio.play("sounds/not_there.ogg", SoundSettings::default()).expect("silent play succeeds");
+        assert!(handle.is_stopped() && !handle.is_paused());
+        handle.pause();
+        handle.set_gain(0.5);
+        handle.stop();
+        assert_eq!(handle.position_seconds(), 0.0);
+        let near = Emitter::default();
+        assert!(audio.play_spatial(Mixer::SFX, "sounds/not_there.ogg", SoundSettings::default(), &near).unwrap().is_none());
+        audio.binaural = true;
+        assert!(audio.play_spatial(Mixer::SFX, "sounds/not_there.ogg", SoundSettings::default(), &near).unwrap().is_none());
+    }
 
     /// **The test that would have caught the bug this sub-phase is named for.**
     ///
@@ -492,5 +543,46 @@ mod tests {
         assert_eq!(sounds.len(), 0);
         sounds.clear();
         assert!(sounds.is_empty());
+    }
+
+    /// A sound a packed game keeps only in a pack file loads as the loose file does (TSF's packed Steam copy,
+    /// 19 Nov 2026): the same frames, and a sound in neither is still reported as missing, not as a bad file.
+    #[test]
+    fn a_sound_only_a_pack_holds_loads_as_the_loose_one_does() {
+        let dir = std::env::temp_dir().join(format!("somnium-audio-pack-{}", std::process::id()));
+        let loose = dir.join("loose");
+        std::fs::create_dir_all(loose.join("assets/audio")).unwrap();
+        // A second of 8 kHz mono 16-bit PCM in a 44-byte WAV header.
+        let samples: Vec<u8> = (0..8000i32).flat_map(|n| (((n * 37) % 2000 - 1000) as i16).to_le_bytes()).collect();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&samples);
+        std::fs::write(loose.join("assets/audio/step.wav"), &wav).unwrap();
+        let pack = dir.join("content.pak");
+        somnium_vfs::write_pack(&pack, &[("assets/audio/step.wav".into(), loose.join("assets/audio/step.wav"))]).unwrap();
+        // The copy as shipped: the pack and no loose sound.
+        let copy = dir.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        somnium_vfs::mount(&copy, &[pack]).unwrap();
+        let mut sounds = Sounds::new();
+        let from_disk = sounds.load(loose.join("assets/audio/step.wav")).expect("the loose sound loads");
+        let from_pack = sounds.load(copy.join("assets/audio/step.wav")).expect("the packed sound loads");
+        assert_eq!(from_pack.frames.len(), 8000);
+        assert_eq!(from_pack.frames.len(), from_disk.frames.len());
+        assert_eq!(from_pack.sample_rate, from_disk.sample_rate);
+        assert!(from_pack.frames.iter().zip(from_disk.frames.iter()).all(|(a, b)| a.left == b.left && a.right == b.right));
+        assert!(matches!(sounds.load(copy.join("assets/audio/none.wav")), Err(AudioError::MissingFile(_))));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

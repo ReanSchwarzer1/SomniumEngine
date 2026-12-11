@@ -171,7 +171,7 @@ impl<G: GameApp> Engine<G> {
                 let Ok(resolved) = resolved else {
                     continue; // the install reports it, as a scene open would
                 };
-                if resolved.canonicalize().is_ok_and(|canonical| uploaded.contains(&canonical)) {
+                if somnium_vfs::canonicalize(&resolved).is_ok_and(|canonical| uploaded.contains(&canonical)) {
                     continue;
                 }
                 let Ok(scene) = somnium_asset::load_gltf_for(&resolved, Some(&parts)) else {
@@ -254,12 +254,15 @@ impl<G: GameApp> Engine<G> {
 
     /// Put a parsed cell's entities into the world and restore their GPU state (from the cache, as a rule).
     fn install_cell(&mut self, index: usize, document: &serde_json::Value) -> Result<(), String> {
-        let report = crate::scene_schema::scene_from_json(&mut self.world, &self.type_registry, document)
-            .map_err(|error| error.to_string())?;
+        // The edit layer's entries for this cell (and moves not yet saved) go in before it spawns.
+        let edited = self.edits_before_cell_spawn(index, document);
+        let report =
+            crate::scene_schema::scene_from_json(&mut self.world, &self.type_registry, edited.as_ref().unwrap_or(document))
+                .map_err(|error| error.to_string())?;
         // Which uploads this cell keeps alive (for eviction once no loaded cell draws them).
         let sources: Vec<PathBuf> = cells::sources_of(document)
             .into_keys()
-            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
+            .filter_map(|source| somnium_vfs::canonicalize(self.imported_source_path(&source).ok()?).ok())
             .collect();
         for source in &sources {
             *self.cell_streamer.source_users.entry(source.clone()).or_default() += 1;
@@ -291,6 +294,7 @@ impl<G: GameApp> Engine<G> {
             }
         }
         if let Some(entities) = self.cell_streamer.loaded.remove(&index) {
+            self.edits_before_cell_unload(&entities);
             for entity in entities.into_iter().rev() {
                 if self.world.is_alive(entity) {
                     self.world.despawn(entity);
@@ -327,7 +331,7 @@ impl<G: GameApp> Engine<G> {
             .filter_map(|e| self.world.get::<crate::ImportedMesh>(e).map(|m| m.source.clone()))
             .collect::<HashSet<String>>()
             .into_iter()
-            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
+            .filter_map(|source| somnium_vfs::canonicalize(self.imported_source_path(&source).ok()?).ok())
             .collect();
         let (mut meshes, mut materials) = (Vec::new(), Vec::new());
         let mut released = 0;

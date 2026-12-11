@@ -4,8 +4,7 @@ The longer list behind the README's summary. Everything here is in both Somnium 
 [Lucid](https://github.com/ReanSchwarzer1/SomniumEngine-Lucid), unless it says otherwise; what only Somnium has is
 listed in the [README](../README.md#only-in-somnium). Where a feature has an
 editor Help page, it is linked. Counts that were in older versions of this list have been left out where they were no
-longer current; `tools/census/generate.py` gives today's numbers. This page describes the `dev` branch (19 November
-2026); `main` holds Somnium as of 30 October.
+longer current; `tools/census/generate.py` gives today's numbers.
 
 ## Rendering
 

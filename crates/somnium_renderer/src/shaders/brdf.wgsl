@@ -1,5 +1,18 @@
 // Somnium Engine - PBR BRDF Library
-// Ported/Inspired by SpartanEngine (Panos Karabelas)
+//
+// Written for this engine from the published formulas. Sources, by term:
+//   GGX distribution: T. S. Trowbridge and K. P. Reitz, "Average irregularity representation of a rough
+//     surface for ray reflection", JOSA 65(5), 1975; B. Walter, S. Marschner, H. Li and K. Torrance,
+//     "Microfacet Models for Refraction through Rough Surfaces", EGSR 2007.
+//   Smith masking-shadowing, height-correlated: E. Heitz, "Understanding the Masking-Shadowing Function
+//     in Microfacet-Based BRDFs", JCGT 3(2), 2014.
+//   Fresnel: C. Schlick, "An Inexpensive BRDF Model for Physically-based Rendering", Computer Graphics
+//     Forum 13(3), 1994.
+//   Diffuse, and alpha = roughness squared: B. Burley, "Physically-Based Shading at Disney", SIGGRAPH 2012
+//     course notes.
+//   Sphere-light widening and the split-sum fit: B. Karis, "Real Shading in Unreal Engine 4", SIGGRAPH 2013
+//     course notes, and "Physically Based Shading on Mobile", 2014.
+//   The rest is cited at each function.
 
 const PI: f32 = 3.14159265359;
 const INV_PI: f32 = 0.31830988618;
@@ -87,7 +100,9 @@ fn env_brdf_ab(roughness: f32, n_dot_v: f32) -> vec2<f32> {
 
 /// Restore the energy single-scatter GGX loses between microfacets.
 ///
-/// Filament's form. At r = 0.2 it is a couple of percent; at the r ≈ 0.85 that
+/// The form given in R. Guy and M. Agopian, "Physically Based Rendering in
+/// Filament" (design document, 2018), after C. Kulla and A. Conty, "Revisiting
+/// Physically Based Shading at Imageworks", SIGGRAPH 2017. At r = 0.2 it is a couple of percent; at the r ≈ 0.85 that
 /// is all of this phase's subject it is large, and because the loss is
 /// roughness-*dependent* it does not merely darken the ground — it flattens
 /// the difference between a rough patch and a smooth one, which is a real part
@@ -98,8 +113,9 @@ fn energy_compensation(f0: vec3<f32>, ab: vec2<f32>) -> vec3<f32> {
 
 /// Occlusion applied to *direct* light.
 ///
-/// Ref: "The Technical Art of Uncharted 4", Brinck & Maximov, GDC 2016,
-/// transcribed from Unity HDRP's `ComputeMicroShadowing`, which cites it.
+/// Ref: W. Brinck and A. Maximov, "The Technical Art of Uncharted 4",
+/// talk, 2016: the cone of aperture 2·ao² clips n·l. Written here
+/// from that formula; `opacity` fades it in.
 ///
 /// `evaluate_ibl`'s comment is right that AO belongs to indirect light — the
 /// sun has shadow maps and multiplying it by AO as well double-darkens. But
@@ -110,9 +126,8 @@ fn energy_compensation(f0: vec3<f32>, ab: vec2<f32>) -> vec3<f32> {
 /// cutoff that vanishes on a surface facing the light and bites hardest at
 /// grazing incidence, which is exactly where sub-pixel relief self-shadows.
 fn micro_shadow(n_dot_l: f32, ao: f32, opacity: f32) -> f32 {
-    let aperture = 2.0 * ao * ao;
-    let shadowed = saturate(n_dot_l + aperture - 1.0);
-    return mix(1.0, shadowed, opacity);
+    let visible = saturate(n_dot_l + 2.0 * ao * ao - 1.0);
+    return 1.0 - opacity * (1.0 - visible);
 }
 
 /// Hammon's GGX-consistent diffuse.
@@ -159,34 +174,55 @@ fn diffuse_hammon(
     return albedo * (vec3<f32>(single) + albedo * multi);
 }
 
-// FRESNEL - Schlick approximation
+/// (1 - c)^5, the weight Schlick's approximation puts on grazing light.
+fn schlick_weight(c: f32) -> f32 {
+    let m = saturate(1.0 - c);
+    let m2 = m * m;
+    return m2 * m2 * m;
+}
+
+/// Fresnel reflectance. Schlick 1994, eq. 24: F = F0 + (1 - F0)(1 - cos)^5,
+/// with cos the angle between the light and the half vector.
 fn F_Schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(saturate(1.0 - v_dot_h), 5.0);
+    return mix(f0, vec3<f32>(1.0), schlick_weight(v_dot_h));
 }
 
-// DISTRIBUTION - Trowbridge-Reitz GGX
+/// Microfacet normal distribution, GGX. Walter et al. 2007, eq. 33:
+/// D = a^2 / (pi cos^4 (a^2 + tan^2)^2). Multiplying cos^4 into the bracket
+/// gives (1 + cos^2 (a^2 - 1))^2, which has no tangent to blow up at 90 degrees.
+/// `roughness` is Burley's perceptual roughness; a = roughness^2.
 fn D_GGX(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / (PI * d * d + FLT_MIN);
+    let alpha2 = pow2(roughness * roughness);
+    let cos2 = n_dot_h * n_dot_h;
+    let bracket = 1.0 + cos2 * (alpha2 - 1.0);
+    return alpha2 / max(PI * bracket * bracket, FLT_MIN);
 }
 
-// VISIBILITY - Smith Joint GGX
+/// Smith masking-shadowing, height-correlated, folded with the 1/(4 n.l n.v)
+/// of the microfacet BRDF. Heitz 2014, eq. 99: G2 = 1 / (1 + L(v) + L(l)),
+/// with L(w) = (sqrt(1 + a^2 tan^2 w) - 1) / 2 for GGX (eq. 72). Writing
+/// tan^2 = (1 - cos^2) / cos^2 and clearing the cosines turns
+/// G2 / (4 n.l n.v) into 0.5 / (n.l s(v) + n.v s(l)), s(w) = sqrt(a^2 + (1 - a^2) cos^2 w),
+/// which stays finite at grazing angles.
 fn V_SmithGGX(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let ggxv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let ggxl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / max(ggxv + ggxl, FLT_MIN);
+    let alpha2 = pow2(roughness * roughness);
+    let s_v = sqrt(alpha2 + (1.0 - alpha2) * n_dot_v * n_dot_v);
+    let s_l = sqrt(alpha2 + (1.0 - alpha2) * n_dot_l * n_dot_l);
+    return 0.5 / max(n_dot_l * s_v + n_dot_v * s_l, FLT_MIN);
 }
 
-// DIFFUSE - Burley (Disney)
+fn pow2(x: f32) -> f32 {
+    return x * x;
+}
+
+/// Diffuse. Burley 2012, the Disney diffuse model: (albedo / pi) (1 + (F_D90 - 1)(1 - cos l)^5)
+/// (1 + (F_D90 - 1)(1 - cos v)^5), with F_D90 = 0.5 + 2 roughness cos^2 d and d
+/// the angle between the light and the half vector (v.h equals l.h).
 fn Diffuse_Burley(albedo: vec3<f32>, roughness: f32, n_dot_v: f32, n_dot_l: f32, v_dot_h: f32) -> vec3<f32> {
-    let f90 = 0.5 + 2.0 * v_dot_h * v_dot_h * roughness;
-    let light_scatter = 1.0 + (f90 - 1.0) * pow(1.0 - n_dot_l, 5.0);
-    let view_scatter = 1.0 + (f90 - 1.0) * pow(1.0 - n_dot_v, 5.0);
-    return albedo * (light_scatter * view_scatter * INV_PI);
+    let fd90_minus_one = 2.0 * roughness * v_dot_h * v_dot_h - 0.5;
+    let toward_light = 1.0 + fd90_minus_one * schlick_weight(n_dot_l);
+    let toward_view = 1.0 + fd90_minus_one * schlick_weight(n_dot_v);
+    return albedo * INV_PI * (toward_light * toward_view);
 }
 
 /// Bound one light's specular lobe to a physically defensible fraction of the

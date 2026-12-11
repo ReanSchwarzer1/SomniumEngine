@@ -371,7 +371,8 @@ fn glass_reads_the_light_grid_its_normal_map_and_the_scene_behind_it() {
 
 #[test]
 fn the_phase_iv_water_modules_validate() {
-    check("water", WATER);
+    // Composed since it reads the lamps: it includes spot_cookie.wgsl for a spot lamp's cone (11 Dec 2026).
+    check("water", &composed("water.wgsl"));
     check("water_spectrum", WATER_SPECTRUM);
     check("underwater", UNDERWATER);
 }

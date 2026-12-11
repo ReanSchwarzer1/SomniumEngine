@@ -5,11 +5,15 @@
 //! without ever seeing `gltf::` crate types directly.
 
 pub mod animated;
+mod atomic_write;
+pub use atomic_write::write_atomic;
 pub mod cook;
 pub mod database;
 /// MORROWIND-M item 3: what references what, across a whole project.
 pub mod depend;
 pub mod material;
+/// glTF and image files read through the packs layer (`somnium_vfs`).
+pub mod packed;
 pub mod preview;
 pub mod residency;
 pub mod scatter;
@@ -257,16 +261,26 @@ pub fn load_gltf(path: impl AsRef<Path>) -> Result<LoadedScene, String> {
 /// Decoding was most of a level's open: the Town spent ~42 s of 46 decoding
 /// every image of every bank, one at a time, including banks it draws five of
 /// 172 parts from (dev record `texture_memory_2026-10-12.md`). Images now
-/// decode on every core, each by `gltf::image::Data::from_source`, the call
-/// `gltf::import` makes, so formats and errors are as before.
+/// decode on every core, each by `packed::image_from_source`, which decodes
+/// as `gltf::import` does, so formats and errors are as before.
 pub fn load_gltf_for(path: impl AsRef<Path>, parts: Option<&HashSet<usize>>) -> Result<LoadedScene, String> {
-    let path = path.as_ref();
+    load_gltf_parsed(path.as_ref(), parts).map(|(scene, _, _)| scene)
+}
+
+/// [`load_gltf_for`], with the parsed document and its buffers, for a caller
+/// that reads more out of the same file (an animated asset's clips) and must
+/// not open and decode it a second time. Files come through the packs layer,
+/// so a model only a pack holds loads as a loose one does.
+pub(crate) fn load_gltf_parsed(
+    path: &Path,
+    parts: Option<&HashSet<usize>>,
+) -> Result<(LoadedScene, gltf::Document, Vec<gltf::buffer::Data>), String> {
     info!("Loading glTF: {:?}", path);
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("./"));
     let gltf::Gltf { document, blob } =
-        gltf::Gltf::open(path).map_err(|e| format!("glTF import failed: {e}"))?;
-    let buffers = gltf::import_buffers(&document, Some(base_dir), blob)
+        packed::open_gltf(path).map_err(|e| format!("glTF import failed: {e}"))?;
+    let buffers = packed::import_buffers(&document, Some(base_dir), blob)
         .map_err(|e| format!("glTF import failed: {e}"))?;
     let wanted = parts.map(|parts| images_for_parts(&document, parts));
 
@@ -616,7 +630,7 @@ pub fn load_gltf_for(path: impl AsRef<Path>, parts: Option<&HashSet<usize>>) -> 
         scene.textures.len(),
         scene.nodes.len(),
     );
-    Ok(scene)
+    Ok((scene, document, buffers))
 }
 
 // ── Internal helpers ───────────────────────────────────────────────────────
@@ -692,7 +706,7 @@ fn attach_sidecar_alpha(
             continue;
         };
 
-        let mask = match image::open(&mask_path) {
+        let mask = match packed::open_image(&mask_path) {
             Ok(m) => m.into_luma8(),
             Err(e) => {
                 warn!("Alpha sidecar {mask_path:?} failed to decode: {e}");
@@ -746,7 +760,7 @@ fn attach_sidecar_height(document: &gltf::Document, base_dir: &Path, scene: &mut
         let Some(image) = document.images().nth(albedo) else { continue };
         let gltf::image::Source::Uri { uri, .. } = image.source() else { continue };
         let Some((path, depth)) = sidecar_height_path(base_dir, uri) else { continue };
-        let grey = match image::open(&path) {
+        let grey = match packed::open_image(&path) {
             Ok(img) => img.into_luma8(),
             Err(e) => {
                 warn!("Height sidecar {path:?} failed to decode: {e}");
@@ -772,13 +786,23 @@ fn sidecar_height_path(base_dir: &Path, uri: &str) -> Option<(std::path::PathBuf
     };
     let (stem, _) = file.split_once("_diff")?;
     let prefix = format!("{stem}_disp_");
-    let path = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(&prefix) && (n.ends_with(".png") || n.ends_with(".jpg")))
-    })?;
-    let depth = std::fs::read_to_string(dir.join(format!("{stem}_disp.json")))
-        .ok()
+    // The first match in NTFS's listing order (names compared in upper case), which is the one the loose folder gave;
+    // a folder in a pack lists in another order.
+    let path = somnium_vfs::read_dir(&dir)
+        .ok()?
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && (n.ends_with(".png") || n.ends_with(".jpg")))
+        })
+        .min_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_uppercase()))?;
+    // The depth note is optional, so it is asked for before it is read: a height map without one is not a file the
+    // packs left out.
+    let note = dir.join(format!("{stem}_disp.json"));
+    let depth = somnium_vfs::is_file(&note)
+        .then(|| somnium_vfs::read_to_string(&note).ok())
+        .flatten()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|v| v.get("depth_m").and_then(serde_json::Value::as_f64))
         .map_or(DEFAULT_HEIGHT_DEPTH_M, |d| d as f32);
@@ -799,7 +823,7 @@ fn sidecar_alpha_path(base_dir: &Path, uri: &str) -> Option<std::path::PathBuf> 
     let (before, after) = file.split_once("_diff")?;
     let after = after.rsplit_once('.').map_or("", |(stem, _)| stem);
     let candidate = dir.join(format!("{before}_alpha{after}.png"));
-    candidate.exists().then_some(candidate)
+    somnium_vfs::exists(&candidate).then_some(candidate)
 }
 
 /// The images the materials of `parts` read. Ordinals count primitives in
@@ -841,6 +865,86 @@ fn images_for_parts(document: &gltf::Document, parts: &HashSet<usize>) -> HashSe
     images
 }
 
+/// One uploaded part of a glTF, as the editor names it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfPart {
+    /// The node's name.
+    pub node: String,
+    /// The mesh's name.
+    pub mesh: String,
+    /// The material's name.
+    pub material: String,
+    /// The image files (or embedded image names) the material reads.
+    pub images: Vec<String>,
+}
+
+/// What each uploaded part of a glTF is, in `ImportedMesh.node` order. Reads the JSON only (a `.glb`'s first chunk),
+/// never geometry or pixels, so asking about a 400 MB bank costs one JSON parse.
+///
+/// # Errors
+/// The file cannot be read or is not glTF.
+pub fn describe_gltf_parts(path: &Path) -> Result<Vec<GltfPart>, String> {
+    use std::io::Read;
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let mut file = somnium_vfs::open(path).map_err(|e| fail(&e))?;
+    let mut bytes = Vec::new();
+    let mut header = [0u8; 20];
+    if file.read_exact(&mut header).is_ok() && &header[..4] == b"glTF" {
+        let length = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
+        bytes.resize(length, 0);
+        file.read_exact(&mut bytes).map_err(|e| fail(&e))?;
+    } else {
+        bytes = somnium_vfs::read(path).map_err(|e| fail(&e))?;
+    }
+    let gltf::Gltf { document, .. } = gltf::Gltf::from_slice(&bytes).map_err(|e| fail(&e))?;
+    fn image(texture: Option<gltf::Texture>) -> Option<String> {
+        let source = texture?.source();
+        Some(match source.source() {
+            gltf::image::Source::Uri { uri, .. } => uri.to_owned(),
+            gltf::image::Source::View { .. } => {
+                source.name().map_or_else(|| format!("embedded image {}", source.index()), str::to_owned)
+            }
+        })
+    }
+    fn walk(node: &gltf::Node, parts: &mut Vec<GltfPart>) {
+        if let Some(mesh) = node.mesh() {
+            for primitive in mesh.primitives() {
+                let material = primitive.material();
+                let pbr = material.pbr_metallic_roughness();
+                let images = [
+                    image(pbr.base_color_texture().map(|t| t.texture())),
+                    image(material.normal_texture().map(|t| t.texture())),
+                    image(pbr.metallic_roughness_texture().map(|t| t.texture())),
+                    image(material.occlusion_texture().map(|t| t.texture())),
+                    image(material.emissive_texture().map(|t| t.texture())),
+                ];
+                let mut seen = Vec::new();
+                for name in images.into_iter().flatten() {
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                    }
+                }
+                parts.push(GltfPart {
+                    node: node.name().unwrap_or_default().to_owned(),
+                    mesh: mesh.name().unwrap_or_default().to_owned(),
+                    material: material.name().unwrap_or("(default material)").to_owned(),
+                    images: seen,
+                });
+            }
+        }
+        for child in node.children() {
+            walk(&child, parts);
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) {
+        for root in scene.nodes() {
+            walk(&root, &mut parts);
+        }
+    }
+    Ok(parts)
+}
+
 /// Every image the document holds, decoded on all cores (only `wanted`, if
 /// given; the rest are 1×1 magenta stand-ins). The first failure fails the
 /// file, as `gltf::import` did.
@@ -861,7 +965,7 @@ fn decode_images(
                 scope.spawn(|| {
                     let mut done = Vec::new();
                     while let Some(&index) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let texture = gltf::image::Data::from_source(images[index].source(), Some(base_dir), buffers)
+                        let texture = packed::image_from_source(images[index].source(), Some(base_dir), buffers)
                             .map(|data| decode_to_rgba8(&data))
                             .map_err(|e| format!("glTF import failed: image {index}: {e}"));
                         done.push((index, texture));
@@ -1385,6 +1489,147 @@ mod height_sidecar_tests {
         assert!((depth - 0.035).abs() < 1e-6, "the note sets the depth");
         assert!(sidecar_height_path(&root, "textures/stone_diff_2k.jpg").is_none(), "no map, no parallax");
         assert!(sidecar_height_path(&root, "textures/brick.png").is_none(), "only _diff colour maps qualify");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod describe_parts_tests {
+    use super::*;
+
+    /// Two parts in walk order, each named with its material and the images it reads; the geometry is never read.
+    #[test]
+    fn parts_are_named_in_import_order_with_their_material_and_images() {
+        let root = std::env::temp_dir().join(format!("somnium-describe-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("bench.gltf");
+        let json = r#"{
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "Bench", "mesh": 0, "children": [1]}, {"name": "Cushion", "mesh": 1}],
+          "meshes": [
+            {"name": "bench_mesh", "primitives": [{"attributes": {"POSITION": 0}, "material": 0}]},
+            {"name": "cushion_mesh", "primitives": [{"attributes": {"POSITION": 0}, "material": 1}]}
+          ],
+          "materials": [
+            {"name": "oak", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}, "normalTexture": {"index": 1}},
+            {"name": "velvet"}
+          ],
+          "textures": [{"source": 0}, {"source": 1}],
+          "images": [{"uri": "textures/oak_diff.png"}, {"uri": "textures/oak_nor.png"}],
+          "buffers": [{"byteLength": 36, "uri": "missing.bin"}],
+          "bufferViews": [{"buffer": 0, "byteLength": 36}],
+          "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                         "min": [0, 0, 0], "max": [1, 1, 1]}]
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let parts = describe_gltf_parts(&path).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].node, "Bench");
+        assert_eq!(parts[0].material, "oak");
+        assert_eq!(parts[0].images, vec!["textures/oak_diff.png", "textures/oak_nor.png"]);
+        assert_eq!(parts[1].node, "Cushion");
+        assert_eq!(parts[1].material, "velvet");
+        assert!(parts[1].images.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod packed_load_tests {
+    use super::*;
+
+    /// A model whose `.bin`, colour map and sidecars (cut-out mask, height map, depth note) are only in a mounted pack
+    /// loads to the same scene as the loose files it was packed from.
+    #[test]
+    fn a_model_only_a_pack_holds_loads_as_the_loose_one_does() {
+        let root = std::env::temp_dir().join(format!("somnium-packed-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let loose = root.join("loose/models");
+        std::fs::create_dir_all(loose.join("textures")).unwrap();
+        // One triangle: three positions, then three u16 indices.
+        let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        bin.extend([0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()));
+        bin.extend([0u8; 2]);
+        let colour = image::RgbImage::from_fn(2, 2, |x, y| image::Rgb([40 * x as u8 + 10, 90 * y as u8 + 5, 200]));
+        let mask = image::GrayImage::from_fn(2, 2, |x, y| image::Luma([if x == y { 255 } else { 0 }]));
+        let height = image::GrayImage::from_fn(2, 2, |x, y| image::Luma([60 * (x + y) as u8]));
+        let files = [
+            "leaf.gltf",
+            "leaf.bin",
+            "textures/oak leaf_diff_1k.png",
+            "textures/oak leaf_alpha_1k.png",
+            "textures/oak leaf_disp_1k.png",
+            "textures/oak leaf_disp.json",
+        ];
+        std::fs::write(loose.join(files[1]), &bin).unwrap();
+        colour.save(loose.join(files[2])).unwrap();
+        mask.save(loose.join(files[3])).unwrap();
+        height.save(loose.join(files[4])).unwrap();
+        std::fs::write(loose.join(files[5]), br#"{"depth_m": 0.02}"#).unwrap();
+        let document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Leaf", "mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "textures": [{"source": 0}],
+            "images": [{"uri": "textures/oak%20leaf_diff_1k.png"}],
+            "buffers": [{"uri": "leaf.bin", "byteLength": 44}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 6}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ]
+        });
+        std::fs::write(loose.join(files[0]), document.to_string()).unwrap();
+
+        let pack = root.join("content.pak");
+        let packed_files: Vec<_> = files.iter().map(|name| (format!("assets/models/{name}"), loose.join(name))).collect();
+        somnium_vfs::write_pack(&pack, &packed_files).unwrap();
+        // The copy's folder is not on the disk at all: every read below is answered by the pack.
+        let copy = root.join("copy");
+        assert_eq!(somnium_vfs::mount(&copy, &[pack]).unwrap(), files.len());
+        assert!(!copy.exists());
+
+        let from_disk = load_gltf(loose.join("leaf.gltf")).unwrap();
+        let from_pack = load_gltf(copy.join("assets/models/leaf.gltf")).unwrap();
+        assert_eq!(from_disk.textures.len(), 2, "the colour map and its height map");
+        assert_eq!(from_disk.textures[0].data[3], 255, "the cut-out mask is in the colour map's alpha");
+        assert_eq!(from_disk.textures[0].data[7], 0);
+        assert_eq!(from_pack.textures.len(), from_disk.textures.len());
+        for (a, b) in from_disk.textures.iter().zip(&from_pack.textures) {
+            assert_eq!((a.width, a.height, &a.data), (b.width, b.height, &b.data));
+        }
+        let (a, b) = (&from_disk.materials[0], &from_pack.materials[0]);
+        assert_eq!((a.alpha_mode, a.foliage, a.height_map, a.height_depth), (AlphaMode::Mask, true, Some(1), 0.02));
+        assert_eq!((b.alpha_mode, b.foliage, b.height_map, b.height_depth), (a.alpha_mode, a.foliage, a.height_map, a.height_depth));
+        assert_eq!(from_pack.meshes.len(), 1);
+        assert_eq!(
+            bytemuck::cast_slice::<Vertex, u8>(&from_disk.meshes[0].vertices),
+            bytemuck::cast_slice::<Vertex, u8>(&from_pack.meshes[0].vertices)
+        );
+        assert_eq!(from_disk.meshes[0].indices, from_pack.meshes[0].indices);
+        assert_eq!(from_pack.nodes.len(), from_disk.nodes.len());
+        let parts = describe_gltf_parts(&copy.join("assets/models/leaf.gltf")).unwrap();
+        assert_eq!(parts[0].images, vec!["textures/oak%20leaf_diff_1k.png"]);
+        assert!(load_gltf(copy.join("assets/models/none.gltf")).is_err(), "a model no pack holds is still an error");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Of two height maps for one colour map, the one NTFS lists first is taken, however the folder listing is sorted.
+    #[test]
+    fn the_height_map_ntfs_lists_first_is_the_one_taken() {
+        let root = std::env::temp_dir().join(format!("somnium-height-order-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // Upper case puts `b` before `_`; lower case puts `_` first.
+        for name in ["wall_disp_a_1k.png", "wall_disp_ab.png"] {
+            std::fs::write(root.join(name), b"png").unwrap();
+        }
+        let (path, _) = sidecar_height_path(&root, "wall_diff_2k.jpg").expect("found");
+        assert!(path.ends_with("wall_disp_ab.png"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

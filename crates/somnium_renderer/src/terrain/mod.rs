@@ -1960,7 +1960,7 @@ impl TerrainData {
     /// Load heightmap + splatmap from a sidecar binary written by
     /// [`Self::save_binary`]. Dimensions must match this terrain's descriptor.
     pub fn load_binary(&mut self, path: &str) -> Result<(), String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+        let bytes = somnium_vfs::read(path).map_err(|e| format!("read {path}: {e}"))?;
         let u32_at = |off: usize| -> Result<u32, String> {
             bytes
                 .get(off..off + 4)

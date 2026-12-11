@@ -1,24 +1,24 @@
-// Phase 15A2: FXAA (Fast Approximate Anti-Aliasing).
+// Edge anti-aliasing on the finished picture (the pass the engine calls FXAA).
 //
-// Ported from Timothy Lottes' FXAA 3.11 "console" quality preset (NVIDIA).
-// Single fullscreen pass over the tone-mapped LDR image: find high-contrast
-// pixels, estimate the edge direction from luma differences across the 4
-// diagonal neighbours, then blur along that edge.
+// Written here on 11 December 2026 from the published method, not from anyone's source: Timothy Lottes, "FXAA"
+// (NVIDIA white paper, 2009), which describes it in steps. Find the pixels whose neighbourhood has real contrast; tell
+// whether the edge through such a pixel runs along the rows or the columns; walk along the edge both ways to find
+// where it ends; from how far along the edge the pixel sits, move its sample a part of a pixel towards the neighbour
+// across the edge, so a stair-step becomes a ramp. A lone bright or dark pixel is softened by its surroundings too.
 //
-// Runs BEFORE the gizmo / outline / UI passes so editor overlays and text stay
-// pixel-sharp — FXAA on UI text looks smeared.
+// Single fullscreen pass over the tone-mapped LDR image. It runs BEFORE the gizmo / outline / UI passes so editor
+// overlays and text stay pixel-sharp.
 //
-// Every tap uses `textureSampleLevel`, not `textureSample`, on purpose: the
-// contrast early-out below is a data-dependent branch, which makes the control
-// flow after it non-uniform. Implicit-derivative sampling is illegal there in
-// WGSL; explicit-LOD sampling is not. The source has no mips anyway.
+// Every tap uses `textureSampleLevel`, not `textureSample`, on purpose: the contrast early-out below is a
+// data-dependent branch, which makes the control flow after it non-uniform. Implicit-derivative sampling is illegal
+// there in WGSL; explicit-LOD sampling is not. The source has no mips anyway.
 
 struct FxaaParams {
     /// Reciprocal of the render target size, in UV units per pixel.
     inv_size: vec2<f32>,
     /// Relative contrast needed to treat a pixel as an edge.
     edge_threshold: f32,
-    /// Absolute darkness floor — below this, skip (avoids chewing on noise).
+    /// Absolute darkness floor: below this, skip (avoids chewing on noise).
     edge_threshold_min: f32,
 }
 
@@ -40,7 +40,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     return VOut(vec4(p, 0.0, 1.0), uv);
 }
 
-/// Perceptual luminance weights (Rec. 601), as used by the original FXAA.
+/// Perceptual luminance (Rec. 601 weights).
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3(0.299, 0.587, 0.114));
 }
@@ -49,57 +49,81 @@ fn tap(uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(src_tex, src_samp, uv, 0.0).rgb;
 }
 
-// Direction-search tuning, from the FXAA 3.11 reference.
-const SPAN_MAX: f32 = 8.0;
-const REDUCE_MUL: f32 = 1.0 / 8.0;
-const REDUCE_MIN: f32 = 1.0 / 128.0;
+/// How far the walk along an edge looks for its end, in pixels each way.
+/// ponytail: one-pixel steps, so a step longer than 16 pixels keeps a little of its stair; lengthen the steps past the
+/// first few if a near-level edge ever shows it.
+const WALK: i32 = 8;
+
+/// Walk from `start` by `step` a pixel at a time until the luma there leaves the edge's own (`edge_luma`) by `limit`.
+/// Returns how many pixels that took and the difference found there (zero when no end was found within `WALK`).
+fn edge_end(start: vec2<f32>, step: vec2<f32>, edge_luma: f32, limit: f32) -> vec2<f32> {
+    for (var i = 1; i <= WALK; i++) {
+        let difference = luma(tap(start + step * f32(i))) - edge_luma;
+        if abs(difference) >= limit {
+            return vec2(f32(i), difference);
+        }
+    }
+    return vec2(f32(WALK), 0.0);
+}
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    let inv = fx.inv_size;
+    let px = fx.inv_size;
+    let here = tap(in.uv);
+    let m = luma(here);
+    let n = luma(tap(in.uv + vec2(0.0, -px.y)));
+    let s = luma(tap(in.uv + vec2(0.0, px.y)));
+    let w = luma(tap(in.uv + vec2(-px.x, 0.0)));
+    let e = luma(tap(in.uv + vec2(px.x, 0.0)));
 
-    let rgb_m = tap(in.uv);
-    let l_m  = luma(rgb_m);
-    let l_nw = luma(tap(in.uv + vec2(-1.0, -1.0) * inv));
-    let l_ne = luma(tap(in.uv + vec2( 1.0, -1.0) * inv));
-    let l_sw = luma(tap(in.uv + vec2(-1.0,  1.0) * inv));
-    let l_se = luma(tap(in.uv + vec2( 1.0,  1.0) * inv));
-
-    let l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
-    let l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
-
-    // Flat neighbourhood — leave it alone. This keeps FXAA from softening
-    // smooth gradients, and skips most of the screen.
-    if (l_max - l_min) < max(fx.edge_threshold_min, l_max * fx.edge_threshold) {
-        return vec4(rgb_m, 1.0);
+    // Leave alone what has no edge in it: most of the picture.
+    let brightest = max(m, max(max(n, s), max(w, e)));
+    let darkest = min(m, min(min(n, s), min(w, e)));
+    let contrast = brightest - darkest;
+    if contrast < max(fx.edge_threshold_min, brightest * fx.edge_threshold) {
+        return vec4(here, 1.0);
     }
 
-    // Edge direction: perpendicular to the luma gradient across the diagonals.
-    var dir = vec2(
-        -((l_nw + l_ne) - (l_sw + l_se)),
-         ((l_nw + l_sw) - (l_ne + l_se)),
-    );
+    let nw = luma(tap(in.uv + vec2(-px.x, -px.y)));
+    let ne = luma(tap(in.uv + vec2(px.x, -px.y)));
+    let sw = luma(tap(in.uv + vec2(-px.x, px.y)));
+    let se = luma(tap(in.uv + vec2(px.x, px.y)));
 
-    // Bias the step length by local contrast so faint edges move less.
-    let dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.25 * REDUCE_MUL, REDUCE_MIN);
-    let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
-    dir = clamp(dir * rcp_dir_min, vec2(-SPAN_MAX), vec2(SPAN_MAX)) * inv;
+    // Which way the edge runs. Luma that bends from one row to the next (a second difference down the columns) means
+    // an edge lying along the rows, and the other way about; the middle row and column count double.
+    let down_columns = abs(nw - 2.0 * w + sw) + 2.0 * abs(n - 2.0 * m + s) + abs(ne - 2.0 * e + se);
+    let along_rows = abs(nw - 2.0 * n + ne) + 2.0 * abs(w - 2.0 * m + e) + abs(sw - 2.0 * s + se);
+    let level = down_columns >= along_rows;
 
-    // Two-tap average (inner) and four-tap average (outer, wider reach).
-    let rgb_a = 0.5 * (
-        tap(in.uv + dir * (1.0 / 3.0 - 0.5)) +
-        tap(in.uv + dir * (2.0 / 3.0 - 0.5))
-    );
-    let rgb_b = rgb_a * 0.5 + 0.25 * (
-        tap(in.uv + dir * -0.5) +
-        tap(in.uv + dir *  0.5)
-    );
+    // The two neighbours across the edge, and which of them the edge lies towards: the one that differs more.
+    let before = select(w, n, level);
+    let after = select(e, s, level);
+    let towards_after = abs(after - m) > abs(before - m);
+    let other = select(before, after, towards_after);
+    let across = select(vec2(px.x, 0.0), vec2(0.0, px.y), level) * select(-1.0, 1.0, towards_after);
+    let along = select(vec2(0.0, px.y), vec2(px.x, 0.0), level);
 
-    // If the wider blur pushed luma outside the neighbourhood range it has
-    // strayed onto an unrelated surface — fall back to the tighter average.
-    let l_b = luma(rgb_b);
-    if l_b < l_min || l_b > l_max {
-        return vec4(rgb_a, 1.0);
+    // Walk the line between this pixel and that neighbour, where one bilinear tap reads the mean of the pair. On the
+    // edge that mean stays at the edge's own luma; where the edge ends it swings to one side's.
+    let edge_luma = 0.5 * (m + other);
+    let limit = 0.25 * abs(other - m);
+    let start = in.uv + across * 0.5;
+    let back = edge_end(start, -along, edge_luma, limit);
+    let ahead = edge_end(start, along, edge_luma, limit);
+
+    // A stair-step is a ramp seen in whole pixels: half a pixel of the neighbour belongs at the step's end, none in the
+    // middle of the run. The pixel takes its share only if the edge, at its nearer end, swings to the other side from
+    // this pixel (it is then on the inside of the corner).
+    let nearer = select(ahead, back, back.x < ahead.x);
+    var shift = 0.0;
+    if nearer.y != 0.0 && (nearer.y < 0.0) != (m < edge_luma) {
+        shift = 0.5 - nearer.x / (back.x + ahead.x);
     }
-    return vec4(rgb_b, 1.0);
+
+    // A pixel that stands out from all eight neighbours at once (a speck, a one-pixel line) is eased towards them.
+    let around = (2.0 * (n + s + w + e) + nw + ne + sw + se) / 12.0;
+    let lone = smoothstep(0.0, 1.0, abs(around - m) / contrast);
+    shift = max(shift, lone * lone * 0.75);
+
+    return vec4(tap(in.uv + across * shift), 1.0);
 }

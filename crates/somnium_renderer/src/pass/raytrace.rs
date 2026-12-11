@@ -14,7 +14,6 @@
 //! says, and effectively Vulkan-only, so every entry point here checks whether
 //! the device granted it and does nothing when it did not.
 
-use std::collections::HashMap;
 
 /// Geometry registered for tracing, keyed by its vertex offset in the pool.
 ///
@@ -34,7 +33,7 @@ struct MeshBlas {
 pub struct RaytracePass {
     /// `None` when the device did not grant ray query.
     tlas: Option<wgpu::Tlas>,
-    blas: HashMap<u32, MeshBlas>,
+    blas: crate::fast_hash::FastMap<u32, MeshBlas>,
     /// Bottom-level structures whose geometry changed and must be (re)built.
     ///
     /// Phase 25B. `build` used to reissue **every** BLAS every frame, which was
@@ -84,7 +83,7 @@ impl RaytracePass {
         if !supported {
             return Self {
                 tlas: None,
-                blas: HashMap::new(),
+                blas: Default::default(),
                 pending_blas: Vec::new(),
                 layout: None,
                 bind_group: None,
@@ -123,7 +122,7 @@ impl RaytracePass {
 
         Self {
             tlas: Some(tlas),
-            blas: HashMap::new(),
+            blas: Default::default(),
             pending_blas: Vec::new(),
             layout: Some(layout),
             bind_group: None,
@@ -250,6 +249,26 @@ impl RaytracePass {
             self.built = None;
         }
         self.pending_blas.retain(|offset| *offset != vertex_offset);
+    }
+
+    /// Empty the top level and build it so, before a scene change. Until its next build the TLAS holds (in wgpu-core)
+    /// every BLAS it last named, so the old level's bottom levels stayed on the card through the whole next load
+    /// (release101 MEMORY.md: 192 MB of Gardens' under the title's load). Nothing is freed here: a BLAS goes when
+    /// its owner drops it and no submission still uses it, as before. The next `build` fills the top level again.
+    pub fn clear_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(tlas) = self.tlas.as_mut() else {
+            return;
+        };
+        for slot in 0..self.instance_count as usize {
+            tlas[slot] = None;
+        }
+        self.instance_count = 0;
+        self.built = None;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Scene TLAS emptied"),
+        });
+        encoder.build_acceleration_structures(std::iter::empty(), std::iter::once(&*tlas));
+        queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Build any BLAS whose geometry changed, and a TLAS from `instances`.
@@ -410,6 +429,12 @@ impl RaytracePass {
 
     pub fn instance_count(&self) -> u32 {
         self.instance_count
+    }
+
+    /// Whether `vertex_offset` has a bottom level: a draw without one never reaches the top level.
+    #[must_use]
+    pub fn has_blas(&self, vertex_offset: u32) -> bool {
+        self.blas.contains_key(&vertex_offset)
     }
 
     pub fn overflowed(&self) -> bool {

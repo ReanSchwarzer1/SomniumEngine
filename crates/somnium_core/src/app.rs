@@ -22,8 +22,8 @@ use somnium_ui::{EditorEvent, GestureId, TerrainInspectorState, UiManager};
 use crate::config::EngineConfig;
 use crate::context::{EngineContext, SimulationClock, SimulationState};
 use crate::editor_commands::{
-    AssignMaterialCmd, CreateEntityCmd, CreateLandscapeCmd, DeleteEntityCmd, EntitySnapshot,
-    FieldUndoSnapshot, SetFieldCmd, SetTransformCmd, TerrainEditCmd, TerrainRestoreOp,
+    AssignMaterialCmd, CommandGroup, CreateEntityCmd, CreateLandscapeCmd, EditorCommand, EntitySnapshot,
+    FieldUndoSnapshot, SetEditorFlagsCmd, SetFieldCmd, SetTransformCmd, TerrainEditCmd, TerrainRestoreOp,
     TerrainRestoreQueue, UndoStack,
 };
 use crate::editor_gizmo::{
@@ -113,24 +113,126 @@ fn shortcut_action_for(
     modifiers: somnium_ui::message::Modifiers,
     game_owns_keyboard: bool,
 ) -> Option<somnium_ui::commands::CommandAction> {
-    somnium_ui::commands::Chord::from_winit(
+    use somnium_ui::{commands::CommandAction as A, editor_event::LevelTool as L};
+    let chord = somnium_ui::commands::Chord::from_winit(
         code,
         modifiers.command(),
         modifiers.shift,
         modifiers.alt,
         false,
-    )
+    )?;
+    let action = somnium_ui::commands::registry().binding(chord)?.action;
     // While the game owns the keyboard — flying the viewport, or in a play
     // session — an unmodified shortcut stands down and the key falls through.
     // Modified chords are unaffected: `Ctrl+S` is unambiguous and should still
-    // save mid-flight and mid-play.
-    .filter(|chord| !game_owns_keyboard || chord.has_modifier())
-    .and_then(|chord| somnium_ui::commands::registry().binding(chord))
-    .map(|command| command.action)
+    // save mid-flight and mid-play. The level tools are edit-mode tools,
+    // modified or not (Shift+F mid-play is a sprinting player's key), except
+    // Select What You Look At (F4), which is made for Play.
+    if game_owns_keyboard && !matches!(action, A::LevelTool(L::SelectLookedAt)) {
+        if !chord.has_modifier() || matches!(action, A::LevelTool(_)) {
+            return None;
+        }
+    }
+    Some(action)
+}
+
+/// The same decision with the UI's keyboard focus in it: while a text box (a search box, the command palette, a
+/// Details field) has the focus it gets every key. A bare `S`, `R` or `T` is a letter there, not the Scale, Rotate
+/// or Terrain tool, Delete takes a character and not the selection, and Ctrl+D is not Duplicate. Only Ctrl+S still
+/// saves. The UI's own dispatcher keeps the same rule (`has_text_focus`); this one runs first and every arm of it
+/// returns, so a key it claimed never reached the box: typing "sunscar" in the palette gave "unca" (20 Nov report).
+fn shortcut_action_with_focus(
+    code: winit::keyboard::KeyCode,
+    modifiers: somnium_ui::message::Modifiers,
+    game_owns_keyboard: bool,
+    text_focus: bool,
+) -> Option<somnium_ui::commands::CommandAction> {
+    shortcut_action_for(code, modifiers, game_owns_keyboard)
+        .filter(|&action| !text_focus || matches!(action, somnium_ui::commands::CommandAction::SaveScene))
+}
+
+/// The key a typed character comes from on a US layout, for the editor script's `type=` step: letters and digits
+/// (a capital is judged as its bare key), space; anything else has no shortcut and is simply typed.
+fn key_code_for_char(c: char) -> Option<winit::keyboard::KeyCode> {
+    use winit::keyboard::KeyCode as K;
+    const LETTERS: [K; 26] = [
+        K::KeyA, K::KeyB, K::KeyC, K::KeyD, K::KeyE, K::KeyF, K::KeyG, K::KeyH, K::KeyI, K::KeyJ, K::KeyK, K::KeyL,
+        K::KeyM, K::KeyN, K::KeyO, K::KeyP, K::KeyQ, K::KeyR, K::KeyS, K::KeyT, K::KeyU, K::KeyV, K::KeyW, K::KeyX,
+        K::KeyY, K::KeyZ,
+    ];
+    const DIGITS: [K; 10] = [
+        K::Digit0, K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9,
+    ];
+    match c {
+        'a'..='z' => Some(LETTERS[c as usize - 'a' as usize]),
+        'A'..='Z' => Some(LETTERS[c as usize - 'A' as usize]),
+        '0'..='9' => Some(DIGITS[c as usize - '0' as usize]),
+        ' ' => Some(K::Space),
+        _ => None,
+    }
 }
 
 fn shortcut_preserves_game_key(action: somnium_ui::commands::CommandAction) -> bool {
     matches!(action, somnium_ui::commands::CommandAction::SaveScene)
+}
+
+/// Take out of `textures` (authored materials' textures, by texture asset) every one `keep` does not name, returning
+/// the bindless slots they held for the caller to free.
+fn unused_material_textures(
+    textures: &mut std::collections::HashMap<somnium_asset::database::AssetId, i32>,
+    keep: &std::collections::HashSet<somnium_asset::database::AssetId>,
+) -> Vec<i32> {
+    let mut released = Vec::new();
+    textures.retain(|texture, slot| {
+        let kept = keep.contains(texture);
+        if !kept {
+            released.push(*slot);
+        }
+        kept
+    });
+    released
+}
+
+/// The authored materials a world draws with: each entity's own, and each vertex paint layer's (`sync_vertex_paint`
+/// resolves those without a `MaterialComponent`, so a scene's paint textures would otherwise be freed and loaded again).
+fn scene_material_assets(world: &World) -> std::collections::HashSet<somnium_asset::database::AssetId> {
+    let mut assets: std::collections::HashSet<_> = world
+        .entities_with::<MaterialComponent>()
+        .filter_map(|entity| world.get::<MaterialComponent>(entity).map(|material| material.asset))
+        .collect();
+    assets.extend(crate::vertex_paint::layer_assets(world));
+    assets
+}
+
+#[cfg(test)]
+mod material_texture_release_tests {
+    use somnium_asset::database::AssetId;
+
+    #[test]
+    fn the_scene_keeps_its_vertex_paint_layer_materials() {
+        let mut world = somnium_ecs::World::new();
+        world.spawn((crate::MaterialComponent { asset: AssetId::from_raw(1), runtime_id: 0 },));
+        world.spawn((crate::vertex_paint::VertexPaintComponent {
+            data: "z1:eJxjYGBgAAAABAAB".into(),
+            layer_g: AssetId::from_raw(2),
+            ..Default::default()
+        },));
+        let assets = super::scene_material_assets(&world);
+        assert!(assets.contains(&AssetId::from_raw(1)), "an entity's own material");
+        assert!(assets.contains(&AssetId::from_raw(2)), "a paint layer's material");
+    }
+
+    #[test]
+    fn a_scene_change_frees_only_the_textures_the_next_scene_does_not_name() {
+        let mut textures: std::collections::HashMap<AssetId, i32> =
+            [(AssetId::from_raw(1), 10), (AssetId::from_raw(2), 11), (AssetId::from_raw(3), 12)].into();
+        let keep = [AssetId::from_raw(2), AssetId::from_raw(9)].into();
+        let mut released = super::unused_material_textures(&mut textures, &keep);
+        released.sort();
+        assert_eq!(released, [10, 12]);
+        assert_eq!(textures, [(AssetId::from_raw(2), 11)].into(), "kept one stays, under its own slot");
+        assert!(super::unused_material_textures(&mut textures, &keep).is_empty(), "nothing is freed twice");
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +283,31 @@ mod shortcut_input_tests {
         assert_eq!(
             shortcut_action_for(KeyCode::KeyS, ctrl, true),
             Some(CommandAction::SaveScene),
+        );
+    }
+
+    /// The level tools never take a key from the game: Shift is a sprint, and Shift+F mid-play is the player's.
+    #[test]
+    fn level_tools_stand_down_while_the_game_owns_the_keyboard() {
+        use somnium_ui::editor_event::LevelTool;
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            shortcut_action_for(KeyCode::KeyF, shift, false),
+            Some(CommandAction::LevelTool(LevelTool::FindInOutliner))
+        );
+        assert_eq!(shortcut_action_for(KeyCode::KeyF, shift, true), None);
+        assert_eq!(
+            shortcut_action_for(KeyCode::End, Modifiers::default(), false),
+            Some(CommandAction::LevelTool(LevelTool::DropToGround))
+        );
+        assert_eq!(shortcut_action_for(KeyCode::End, Modifiers::default(), true), None);
+        assert_eq!(
+            shortcut_action_for(KeyCode::F4, Modifiers::default(), true),
+            Some(CommandAction::LevelTool(LevelTool::SelectLookedAt)),
+            "F4 is made for Play: what you see, stopped and selected"
         );
     }
 
@@ -244,6 +371,45 @@ mod shortcut_input_tests {
                 "{key:?} is a fly-cam key and must fall through while flying"
             );
         }
+    }
+
+    /// The developer's report of 20 Nov, as a test: Ctrl+P's place search (and most search boxes) missed key
+    /// presses. The keys a bare shortcut owns never reached a focused box. With the focus in a text box, every key
+    /// is the box's; only Ctrl+S still saves.
+    #[test]
+    fn a_focused_text_box_keeps_every_key_but_save() {
+        use super::{key_code_for_char, shortcut_action_with_focus};
+        let none = Modifiers::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        // Grounded: without the focus these keys are shortcuts, or the test measures nothing.
+        assert_eq!(
+            shortcut_action_with_focus(KeyCode::KeyS, none, false, false),
+            Some(CommandAction::SetGizmoMode(2))
+        );
+        assert_eq!(
+            shortcut_action_with_focus(KeyCode::KeyD, ctrl, false, false),
+            Some(CommandAction::DuplicateSelected)
+        );
+        // Typing "sunscar": no letter is taken, and neither is Delete or Ctrl+D.
+        for c in "sunscar trees 0123456789".chars() {
+            let key = key_code_for_char(c).expect("a letter, digit or space has a key");
+            assert_eq!(
+                shortcut_action_with_focus(key, none, false, true),
+                None,
+                "{c:?} must reach the focused box"
+            );
+        }
+        for key in [KeyCode::Delete, KeyCode::Backspace, KeyCode::End, KeyCode::Home] {
+            assert_eq!(shortcut_action_with_focus(key, none, false, true), None, "{key:?} is the box's");
+        }
+        assert_eq!(shortcut_action_with_focus(KeyCode::KeyD, ctrl, false, true), None);
+        assert_eq!(
+            shortcut_action_with_focus(KeyCode::KeyS, ctrl, false, true),
+            Some(CommandAction::SaveScene)
+        );
     }
 }
 
@@ -1125,6 +1291,8 @@ pub struct Engine<G: GameApp> {
     /// resolved against the order the user can actually see.
     outliner_order: Vec<somnium_ecs::entity::Entity>,
     outliner_hierarchy: crate::outliner_hierarchy::OutlinerHierarchy,
+    /// The open scene's edit layer, the selection card and the level tools (`app_editing.rs`).
+    editing: editing_host::EditingState,
     /// TOWN-PERF: when the outliner rows were last gathered, and the entity
     /// count and primary selection they were gathered for. See `OUTLINER_REFRESH`.
     outliner_refreshed: Option<std::time::Instant>,
@@ -1293,6 +1461,8 @@ pub struct Engine<G: GameApp> {
     precipitation_entity: Option<somnium_ecs::Entity>,
     /// Title-bar close requested a shutdown.
     ui_wants_exit: bool,
+    /// The author answered "Save changes?" on the way out, so closing no longer asks.
+    quit_confirmed: bool,
     /// Map load completed this frame; game code seeds fly-cam / boat after ECS reset.
     pending_map_load: Option<crate::MapLoadResult>,
     // ── Phase 16-C: scripting ────────────────────────────────────────────
@@ -1802,6 +1972,7 @@ impl<G: GameApp + 'static> Engine<G> {
             selection: crate::selection::Selection::default(),
             outliner_order: Vec::new(),
             outliner_hierarchy: crate::outliner_hierarchy::OutlinerHierarchy::default(),
+            editing: editing_host::EditingState::default(),
             outliner_refreshed: None,
             outliner_seen: (0, None),
             settings: settings_store,
@@ -1875,6 +2046,7 @@ impl<G: GameApp + 'static> Engine<G> {
             weather_state: crate::weather::WeatherState::default(),
             precipitation_entity: None,
             ui_wants_exit: false,
+            quit_confirmed: false,
             pending_map_load: None,
             scripts: crate::script_host::ScriptHost::default(),
             script_input: crate::script_input::ScriptInputTracker::new(),
@@ -2523,6 +2695,7 @@ impl<G: GameApp> Engine<G> {
 
         match kind {
             SceneKind::MapRecipe | SceneKind::LegacyDump => {
+                self.reset_editing(None);
                 let Some((renderer, render_ctx)) =
                     self.renderer.as_mut().zip(self.render_ctx.as_ref())
                 else {
@@ -2569,6 +2742,9 @@ impl<G: GameApp> Engine<G> {
             self.world.despawn(entity);
         }
 
+        // The edit layer beside the scene: the author's own changes, applied before anything spawns.
+        let edited = self.edits_before_scene_spawn(path, document);
+        let document = edited.as_ref().unwrap_or(document);
         let report = match crate::scene_schema::scene_from_json(
             &mut self.world,
             &self.type_registry,
@@ -2589,6 +2765,7 @@ impl<G: GameApp> Engine<G> {
             }
         }
 
+        self.release_unused_material_textures();
         self.reconstruct_scene_gpu(path);
         crate::propagate_transforms(&mut self.world);
         info!(
@@ -2597,6 +2774,7 @@ impl<G: GameApp> Engine<G> {
             report.warnings.len()
         );
         self.after_scene_load(path);
+        self.edits_after_scene_spawn();
     }
 
     /// Where an `ImportedMesh.source` lives on disk, contained by the project.
@@ -2634,7 +2812,7 @@ impl<G: GameApp> Engine<G> {
             })
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .filter_map(|source| self.imported_source_path(source).ok()?.canonicalize().ok())
+            .filter_map(|source| somnium_vfs::canonicalize(self.imported_source_path(source).ok()?).ok())
             .collect();
         let released = self.imported_uploads.retain_sources(&keep);
         let retained = self.imported_uploads.vertex_offsets();
@@ -2685,6 +2863,59 @@ impl<G: GameApp> Engine<G> {
             vertex_mib = vertex_bytes / 1_048_576,
             index_mib = index_bytes / 1_048_576,
             "Released outgoing scene uploads"
+        );
+    }
+
+    /// Hand back the authored materials' textures (`material_textures`) the scene just spawned does not use.
+    ///
+    /// They were kept for the rest of the session: every level's decals and lamp glass stayed on the card (RGBA8, no
+    /// mips) after it was left, 451 MB of the title's in every level and 170 MB more for each level visited (release101
+    /// MEMORY.md). Runs inside the scene load after the new entities spawn and before anything is submitted, so the GPU
+    /// is still idle from `wait_gpu`. Textures the scene does use stay; the rest load again, as at first, when a scene
+    /// names them (`sync_authored_material_components`, the particles).
+    fn release_unused_material_textures(&mut self) {
+        let mut keep = std::collections::HashSet::new();
+        for material in scene_material_assets(&self.world) {
+            if let Some(document) = self.material_documents.get(&material) {
+                let asset = &document.asset;
+                keep.extend([
+                    asset.albedo_map,
+                    asset.normal_map,
+                    asset.metallic_roughness_map,
+                    asset.occlusion_map,
+                    asset.emissive_map,
+                    asset.height_map,
+                ]);
+            }
+        }
+        for entity in self.world.entities_with::<crate::ParticleEmitter>() {
+            if let Some(emitter) = self.world.get::<crate::ParticleEmitter>(entity) {
+                keep.insert(emitter.texture);
+            }
+        }
+        let released = unused_material_textures(&mut self.material_textures, &keep);
+        if released.is_empty() {
+            return;
+        }
+        let Some((renderer, ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref()) else {
+            return;
+        };
+        for &slot in &released {
+            if slot >= 0 && renderer.texture_pool.release(slot as u32) {
+                renderer.global_pool.clear_slot(slot as usize);
+            }
+        }
+        renderer.global_pool.update_textures(&ctx.device);
+        // A material still naming a freed slot would sample whatever image takes it next: each one is written again
+        // from the map, so a freed map reads as none until its texture is back.
+        let assets: Vec<_> = self.material_runtime.keys().copied().collect();
+        for asset in assets {
+            self.refresh_material_gpu(asset);
+        }
+        info!(
+            released = released.len(),
+            kept = self.material_textures.len(),
+            "Released material textures the scene does not use"
         );
     }
 
@@ -2995,7 +3226,7 @@ impl<G: GameApp> Engine<G> {
                     renderer.create_terrain_with_asset_dir(ctx, desc, &asset_dir)
                 };
                 let sidecar = format!("{path}.terrain{}.bin", component.terrain_id);
-                if (!existed || std::path::Path::new(&sidecar).is_file())
+                if (!existed || somnium_vfs::is_file(&sidecar))
                     && let Some(terrain) = renderer.terrain_mut(id)
                 {
                     match terrain.load_binary(&sidecar) {
@@ -3285,6 +3516,7 @@ impl<G: GameApp> Engine<G> {
             self.terrain_stroke = None;
         }
         self.refresh_gizmo_anchor();
+        self.touch_selection();
     }
 
     /// Put the transform gizmo where the primary selection actually is.
@@ -3462,7 +3694,7 @@ impl<G: GameApp> Engine<G> {
     /// `DataTable` and never learns what a catalogue is.
     fn load_localisation(&mut self) {
         let dir = self.locale_dir();
-        if !dir.is_dir() {
+        if !somnium_vfs::is_dir(&dir) {
             // A project with no translations is the ordinary case, not an
             // error. The panel opens empty and says nothing alarming.
             return;
@@ -3807,7 +4039,10 @@ fn copy_content(from: &std::path::Path, to: &std::path::Path) -> std::io::Result
     }
 }
 
-/// Send a file or folder to the Recycle Bin through the shell, so it can be restored. Nothing is ever erased here.
+/// Send a file or folder to the Recycle Bin through the shell, so it can be restored. The bin refuses what is
+/// larger than its share of the drive, and the shell then erases it for good: with FOF_NOCONFIRMATION alone it
+/// did so without a word (a 56 GB tree was lost that way on this machine). FOF_WANTNUKEWARNING makes the shell
+/// ask first; No keeps the file, and this reports that the bin did not take it.
 #[cfg(target_os = "windows")]
 fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
@@ -3832,6 +4067,7 @@ fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     const FOF_NOCONFIRMATION: u16 = 0x0010;
     const FOF_ALLOWUNDO: u16 = 0x0040;
     const FOF_NOERRORUI: u16 = 0x0400;
+    const FOF_WANTNUKEWARNING: u16 = 0x4000;
     if !path.exists() {
         return Err("that file is no longer there".to_string());
     }
@@ -3843,7 +4079,7 @@ fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
         func: FO_DELETE,
         from: from.as_ptr(),
         to: std::ptr::null(),
-        flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI,
         aborted: 0,
         mappings: std::ptr::null_mut(),
         title: std::ptr::null(),
@@ -3939,10 +4175,22 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
             self.physics = Some(PhysicsWorld::new(PhysicsConfig::default()));
         }
 
+        // SOMNIUM_NO_AUDIO=1 runs silent on purpose: capture runs, and the proof that a machine with no sound device
+        // still runs.
+        let no_audio = std::env::var("SOMNIUM_NO_AUDIO").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false" | "off"));
+        if self.audio.is_none() && no_audio {
+            info!("SOMNIUM_NO_AUDIO: running without sound");
+            self.audio = Some(AudioEngine::silent());
+        }
         if self.audio.is_none() {
             match AudioEngine::new() {
                 Ok(engine) => self.audio = Some(engine),
-                Err(e) => tracing::error!("Failed to initialize audio: {}", e),
+                Err(e) => {
+                    // No device (off, missing, or held by another program): run silent rather than
+                    // panic at the first frame, which unwraps the engine in a dozen places.
+                    tracing::error!("Failed to initialize audio: {e}; running without sound");
+                    self.audio = Some(AudioEngine::silent());
+                }
             }
         }
 
@@ -3972,7 +4220,8 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
 
         let size = LogicalSize::new(self.config.window_size.0, self.config.window_size.1);
         let mut attrs = WindowAttributes::default()
-            .with_title("Somnium Engine")
+            // A player's build is the game: its own name from the first frame (release audit X1, 11 Dec 2026).
+            .with_title(if self.config.player_mode { self.config.window_title.as_str() } else { "Somnium Engine" })
             .with_inner_size(size)
             .with_resizable(self.config.resizable)
             // MORROWIND-I. Created invisible and shown at the end of this
@@ -4020,6 +4269,9 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 self.window = Some(Arc::clone(&window));
 
                 info!("Initializing rendering subsystems...");
+                // A GPU error stops the game, with the GPU named for its crash report; the editor logs it and stays
+                // up, so a bad shader edit can be saved around and fixed.
+                somnium_renderer::context::set_gpu_errors_fatal(self.config.player_mode);
                 let render_ctx = pollster::block_on(RenderContext::new(Arc::clone(&window)));
                 let started = std::time::Instant::now();
                 let renderer = SomniumRenderer::new(&render_ctx);
@@ -4060,6 +4312,11 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 self.foliage_failed = [false; 256];
                 self.renderer = Some(renderer);
                 self.ui_manager = Some(ui_manager);
+                if self.config.player_mode {
+                    if let Some(ui) = &mut self.ui_manager {
+                        ui.set_game_title(&self.config.window_title);
+                    }
+                }
 
                 // MORROWIND-M item 2. Read once at startup rather than on the
                 // asset inventory's job: a catalogue is a handful of files, and
@@ -4268,11 +4525,9 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
         //
         // `play_session_active` is read from the engine's own flag rather than
         // the UI's, so the rule still holds in a headless or UI-less run.
-        let game_owns_keyboard = self.play_session_active
-            || self
-                .ui_manager
-                .as_ref()
-                .is_some_and(somnium_ui::UiManager::viewport_camera_active);
+        // The whole decision, the text box's focus in it, is `editor_shortcut_for_key` (the editor script's `type=`
+        // step asks the same one).
+        let text_focus = self.ui_manager.as_ref().is_some_and(somnium_ui::UiManager::has_text_focus);
         if let WindowEvent::KeyboardInput { event: key_ev, .. } = &event {
             if key_ev.state == winit::event::ElementState::Pressed && !key_ev.repeat {
                 use winit::keyboard::PhysicalKey;
@@ -4281,11 +4536,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                         self.cancel_persona_stroke();
                         return;
                     }
-                    let action = if self.config.player_mode {
-                        None
-                    } else {
-                        shortcut_action_for(code, self.shortcut_modifiers, game_owns_keyboard)
-                    };
+                    let action = self.editor_shortcut_for_key(code);
                     use somnium_ui::commands::CommandAction as A;
                     match action {
                         Some(A::NewScene) => {
@@ -4345,8 +4596,9 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
         }
 
         // ── 2. Other shortcuts (non-Ctrl) ──────────────────────────────────────
+        // A text box with the focus keeps these too: `[`, `-` or `1` is a character there, not the terrain brush.
         if let WindowEvent::KeyboardInput { event: key_ev, .. } = &event {
-            if key_ev.state == winit::event::ElementState::Pressed && !key_ev.repeat {
+            if key_ev.state == winit::event::ElementState::Pressed && !key_ev.repeat && !text_focus {
                 use winit::keyboard::{KeyCode as WKC, PhysicalKey};
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
                     match code {
@@ -4610,25 +4862,34 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                     if band.is_dragged() {
                         self.apply_marquee(band);
                     } else {
-                        let hit = self.entities_under_cursor().into_iter().next();
+                        let hit = self.click_pick();
                         self.selection.set_single(hit);
                         self.after_selection_change();
+                        self.reveal_selection_in_outliner(true);
                     }
                     gizmo_consumed = true;
                 }
                 if let Some(drag) = self.gizmo_drag.take() {
-                    if let Some(entity) = self.world.find_entity_by_index(drag.entity_index) {
-                        let final_t = self
-                            .world
-                            .get::<Transform>(entity)
-                            .copied()
-                            .unwrap_or(drag.start_transform);
-                        let cmd = Box::new(SetTransformCmd::new(
-                            drag.entity_index,
-                            drag.start_transform,
-                            final_t,
-                        ));
-                        self.undo_stack.push_silent(cmd);
+                    // Every moved entity, the followers too: undo used to put back only the primary.
+                    let starts = std::iter::once((drag.entity_index, drag.start_transform))
+                        .chain(drag.followers.iter().map(|f| (f.entity_index, f.start_transform)));
+                    let mut moves: Vec<Box<dyn EditorCommand>> = Vec::new();
+                    for (index, start) in starts {
+                        let Some(entity) = self.world.find_entity_by_index(index) else {
+                            continue;
+                        };
+                        let end = self.world.get::<Transform>(entity).copied().unwrap_or(start);
+                        if end.translation != start.translation
+                            || end.rotation != start.rotation
+                            || end.scale != start.scale
+                        {
+                            moves.push(Box::new(SetTransformCmd::new(index, start, end)));
+                        }
+                    }
+                    if !moves.is_empty() {
+                        self.undo_stack
+                            .push_silent(Box::new(CommandGroup::named("Transform".to_owned(), moves)));
+                        self.scene_dirty = true;
                     }
                     gizmo_consumed = true;
                 }
@@ -4898,7 +5159,14 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 || new_t.translation - start.translation,
                 |drag| drag.parent_world.transform_point3(new_t.translation) - drag.gizmo_pos,
             );
-            let spin = new_t.rotation * start.rotation.inverse();
+            // The followers take the turn in world space (each writes it into its own parent's frame).
+            let spin = self.gizmo_drag.as_ref().map_or_else(
+                || new_t.rotation * start.rotation.inverse(),
+                |drag| {
+                    let parent = drag.parent_world.to_scale_rotation_translation().1;
+                    parent * new_t.rotation * start.rotation.inverse() * parent.inverse()
+                },
+            );
             let growth = glam::Vec3::new(
                 safe_ratio(new_t.scale.x, start.scale.x),
                 safe_ratio(new_t.scale.y, start.scale.y),
@@ -5078,6 +5346,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                     row.locked = flags.locked;
                 }
                 entity_tags(&self.world, entity, &mut row.tags);
+                self.decorate_outliner_row(entity, row);
                 if self
                     .world
                     .get::<crate::prefab::PrefabMember>(entity)
@@ -5371,6 +5640,9 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 (None, None)
             };
             self.zone_end();
+            self.run_editor_script();
+            self.touch_selection();
+            let selection_card = self.selection_card();
             self.zone_begin("Panel: hand to UI");
             if let Some(ui) = &mut self.ui_manager {
                 if refresh {
@@ -5402,7 +5674,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 // Levels first, then a separator (empty path), then recents
                 // that are not levels — fewer of them beside a level list, so
                 // the menu still fits a 900-pixel window.
-                let entry = |path: &std::path::PathBuf| (path.to_string_lossy().into_owned(), path.exists());
+                let entry = |path: &std::path::PathBuf| (path.to_string_lossy().into_owned(), somnium_vfs::exists(path));
                 let recent_cap = if self.level_scenes.is_empty() { usize::MAX } else { 5 };
                 let recents: Vec<_> = self
                     .recent_scenes
@@ -5433,6 +5705,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                         .and_then(|idx| tree.iter().find(|row| row.id == idx))
                         .map(|row| row.name.as_str()),
                 );
+                ui.set_selection_card(selection_card.as_deref());
                 if let Some(t) = sel_t {
                     let (rx, ry, rz) = t.rotation.to_euler(glam::EulerRot::XYZ);
                     ui.update_inspector(
@@ -5651,7 +5924,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
             );
             self.game.on_render(&mut ctx);
 
-            if ctx.should_exit {
+            if ctx.should_exit && self.may_quit() {
                 self.initiate_shutdown(event_loop);
                 return;
             }
@@ -5938,7 +6211,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 self.game.on_map_loaded(&mut ctx, &result);
             }
         }
-        if self.ui_wants_exit {
+        if std::mem::take(&mut self.ui_wants_exit) && self.may_quit() {
             self.initiate_shutdown(event_loop);
             return;
         }
@@ -6523,8 +6796,12 @@ impl<G: GameApp> Engine<G> {
         // thumbnail requests, preview jobs, external imports — has to keep
         // running on a frame where the inventory has nothing to do.
         let due = self.asset_scan.is_none() && now >= self.next_asset_scan;
+        // A packed copy does not change under it, and its content is in pack files with no folders to walk:
+        // one fixed stamp lists it once, and again only where something here clears the stamp. A player run on
+        // loose files (Play From Start, --standalone) keeps the full scan and still sees a file change while it runs.
+        let packed = self.config.player_mode && somnium_vfs::mounted();
         let changed = due && {
-            let stamp = content_root_stamp(&self.config.content_root);
+            let stamp = if packed { (0, 0) } else { content_root_stamp(&self.config.content_root) };
             let moved = self.asset_scan_stamp != Some(stamp);
             self.asset_scan_stamp = Some(stamp);
             self.next_asset_scan = now + std::time::Duration::from_millis(350);
@@ -6537,6 +6814,12 @@ impl<G: GameApp> Engine<G> {
                 .submit("Asset inventory", JobPriority::Background, move |ctx| {
                     ctx.check_cancelled()
                         .map_err(|error| format!("{error:?}"))?;
+                    if packed {
+                        // What is there and where, with nothing hashed or parsed. The dependency index is the
+                        // editor's, so a packed copy's is empty.
+                        let snapshot = somnium_asset::database::AssetDb::scan_player(root)?;
+                        return Ok((snapshot, somnium_asset::depend::DependencyIndex::default()));
+                    }
                     let snapshot = somnium_asset::database::AssetDb::scan(root)?;
                     ctx.set_progress(0.8);
                     // On the job, not on the frame: this opens every scene,
@@ -6783,14 +7066,16 @@ impl<G: GameApp> Engine<G> {
         self.game.on_event(&mut ctx, &engine_event);
         let speed_request = ctx.camera_speed_request;
 
-        if ctx.should_exit {
+        if ctx.should_exit && self.may_quit() {
             self.initiate_shutdown(event_loop);
             return;
         }
 
         if matches!(engine_event, EngineEvent::WindowCloseRequested) {
             self.floating_layout.flush(true);
-            self.initiate_shutdown(event_loop);
+            if self.may_quit() {
+                self.initiate_shutdown(event_loop);
+            }
         }
 
         // Phase 20B: apply a camera-speed change requested by game code
@@ -6802,6 +7087,31 @@ impl<G: GameApp> Engine<G> {
                 ui.update_camera_speed(norm, speed);
             }
         }
+    }
+
+    /// Whether the editor may close now. With unsaved changes it asks "Save changes?" first and says no; the answer
+    /// comes back as `EditorEvent::Quit`. A game run as a game, an automated capture run (`SOMNIUM_CAPTURE_QUIT`) and
+    /// an answered question close at once.
+    fn may_quit(&mut self) -> bool {
+        if self.config.player_mode
+            || self.quit_confirmed
+            || !self.scene_dirty
+            || std::env::var_os("SOMNIUM_CAPTURE_QUIT").is_some()
+        {
+            return true;
+        }
+        if self.ui_manager.is_none() {
+            return true;
+        }
+        if self.play_session_active {
+            // Back to the editor first, so the question is on screen.
+            self.handle_editor_event(EditorEvent::StopSimulation);
+        }
+        if let Some(ui) = self.ui_manager.as_mut() {
+            ui.set_scene_dirty(true);
+            ui.prompt_unsaved_quit();
+        }
+        false
     }
 
     fn initiate_shutdown(&mut self, event_loop: &ActiveEventLoop) {
@@ -7729,6 +8039,7 @@ impl<G: GameApp> Engine<G> {
         let Some(stroke) = self.terrain_stroke.take() else {
             return false;
         };
+        self.note_terrain_edit();
         let Some(region) = stroke.region else {
             return true;
         };
@@ -9319,7 +9630,7 @@ impl<G: GameApp> Engine<G> {
             return;
         }
         let FoliageEntry { name, path, .. } = FOLIAGE_PALETTE[idx];
-        if !std::path::Path::new(path).exists() {
+        if !somnium_vfs::exists(path) {
             warn!("Foliage: {name} is not installed at {path}");
             return;
         }
@@ -9530,6 +9841,8 @@ impl<G: GameApp> Engine<G> {
                         self.terrain_restore_queue.clone(),
                     )));
                 self.scene_dirty = true;
+                // The edit layer does not keep painted foliage: Save must say so, as it does for sculpting.
+                self.editing.terrain_touched = true;
             }
             return true;
         }
@@ -9556,6 +9869,7 @@ impl<G: GameApp> Engine<G> {
                     self.terrain_restore_queue.clone(),
                 )));
             self.scene_dirty = true;
+            self.editing.terrain_touched = true;
         }
         let total = terrain.painted_foliage.len();
         let entry_name = self.foliage_kind_name(brush.kind).to_owned();
@@ -11079,6 +11393,24 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::FocusSelection => self.focus_camera_on_selection(),
+            EditorEvent::LevelTool(tool) => {
+                use somnium_ui::editor_event::LevelTool as L;
+                match tool {
+                    L::DropToGround => self.drop_selection_to_ground(false),
+                    L::AlignToSurface => self.drop_selection_to_ground(true),
+                    L::FindFloating => self.find_floating_objects(),
+                    L::ToggleHide => self.toggle_hide_selection(),
+                    L::Isolate => self.isolate_selection(),
+                    L::EndIsolation => self.end_isolation(),
+                    L::FindInOutliner => self.reveal_selection_in_outliner(false),
+                    L::SelectParent => self.select_parent(),
+                    L::SaveSceneAs => self.save_scene_as(),
+                    L::CopyIdentity => self.copy_identity(),
+                    L::SelectLookedAt => self.select_looked_at(),
+                    L::Census => self.census(),
+                    L::SelectSameAsset => self.select_same_asset(),
+                }
+            }
 
             EditorEvent::RenameSelected => {}
 
@@ -11505,10 +11837,16 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::DeleteSelected => {
-                if let Some(entity) = self.selection.primary {
-                    let cmd = Box::new(DeleteEntityCmd::new(entity.index()));
+                // Every selected entity with every part under it. Deleting the primary alone left the rest of a
+                // multi-selection, and walking `Children` (sixteen slots) left parts seventeen on standing.
+                let roots = self.selection.as_slice().to_vec();
+                if !roots.is_empty() {
+                    let cmd = Box::new(crate::editor_commands::DeleteSubtreesCmd::new(&mut self.world, &roots));
                     self.undo_stack
                         .push(cmd, &mut self.world, &mut self.selection.primary);
+                    self.selection.retain_alive(&self.world);
+                    self.selection.reconcile();
+                    self.scene_dirty = true;
                     if let Some(r) = &mut self.renderer {
                         r.clear_gizmo();
                     }
@@ -11516,13 +11854,15 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::Undo => {
-                self.undo_stack
-                    .undo(&mut self.world, &mut self.selection.primary);
+                if self.undo_stack.undo(&mut self.world, &mut self.selection.primary) {
+                    self.scene_dirty = true;
+                }
             }
 
             EditorEvent::Redo => {
-                self.undo_stack
-                    .redo(&mut self.world, &mut self.selection.primary);
+                if self.undo_stack.redo(&mut self.world, &mut self.selection.primary) {
+                    self.scene_dirty = true;
+                }
             }
 
             EditorEvent::ToggleShadingMode => {
@@ -11558,10 +11898,18 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::OpenScenePicker => {
+                // Both games keep their levels as `scenes/*.scene.json`, which a `.somnium`-only filter hid.
+                let start = self
+                    .config
+                    .project_root
+                    .as_ref()
+                    .map(|root| root.join("scenes"))
+                    .filter(|scenes| scenes.is_dir())
+                    .unwrap_or_else(|| self.config.content_root.clone());
                 let Some(path) = rfd::FileDialog::new()
                     .set_title("Open Scene")
-                    .add_filter("Somnium scene", &["somnium"])
-                    .set_directory(&self.config.content_root)
+                    .add_filter("Scene", &["json", "somnium"])
+                    .set_directory(&start)
                     .pick_file()
                 else {
                     return;
@@ -11928,69 +12276,10 @@ impl<G: GameApp> Engine<G> {
                 }
             }
 
-            EditorEvent::SaveScene => {
-                self.flush_material_assets();
-                let path = "scene.somnium";
-                // Phase 16-A: the schema-driven format (`version: 3`).
-                // It writes whatever the registry describes, which is how
-                // script attachments and their authored properties reach
-                // the file at all — the hand-written version-1 walk has no
-                // way to express them.
-                match crate::scene_schema::save_scene_schema(
-                    &mut self.world,
-                    &self.type_registry,
-                    path,
-                ) {
-                    Ok(()) => {
-                        info!("Scene saved to {}", path);
-                        self.scene_dirty = false;
-                        // A clean manual save is the moment there is nothing
-                        // left to recover, so the autosaves go with it. Leaving
-                        // them would offer the person older work next launch.
-                        self.autosave.saved();
-                        crate::autosave::clear(&self.config.content_root);
-                        self.remember_recent_scene(std::path::Path::new(path));
-                        if let Some(ui) = self.ui_manager.as_mut() {
-                            ui.set_scene_name(Some(path.to_string()));
-                        }
-                        if let Some(ui) = &mut self.ui_manager {
-                            ui.push_toast("Scene saved");
-                            // Saving is what "modified" was measured against.
-                            ui.reset_inspector_baseline();
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Failed to save scene: {}", e);
-                        if let Some(ui) = &mut self.ui_manager {
-                            ui.push_toast("Save failed");
-                        }
-                    }
-                }
-                // Phase 14F-3: heightmap + splatmap sidecars, one per terrain.
-                if let Some(r) = &self.renderer {
-                    let terrain_ids: Vec<u32> = self
-                        .world
-                        .entities()
-                        .filter_map(|e| {
-                            self.world
-                                .get::<TerrainComponent>(e)
-                                .map(|tc| tc.terrain_id)
-                        })
-                        .collect();
-                    for id in terrain_ids {
-                        if let Some(t) = r.terrain(id) {
-                            let sidecar = format!("{path}.terrain{id}.bin");
-                            match t.save_binary(&sidecar) {
-                                Ok(()) => info!("Terrain {} data saved to {}", id, sidecar),
-                                Err(e) => warn!("Failed to save terrain {}: {}", id, e),
-                            }
-                        }
-                    }
-                }
-            }
-
+            EditorEvent::SaveScene => self.save_scene_edits(),
             EditorEvent::NewScene => {
                 info!("Creating new scene");
+                self.reset_editing(None);
                 self.animation_authoring
                     .clear(&mut self.world, self.physics.as_mut());
                 self.navigation_editor.clear(&mut self.world);
@@ -12051,84 +12340,50 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::DuplicateSelected => {
-                if let Some(entity) = self.selection.primary {
-                    let transform = self
-                        .world
-                        .get::<Transform>(entity)
-                        .copied()
-                        .unwrap_or_else(|| Transform::from_translation(glam::Vec3::ZERO));
-                    let name = self
-                        .world
-                        .get::<Name>(entity)
-                        .map(|n| Name::new(&format!("{}_copy", n.as_str())))
-                        .unwrap_or_else(|| Name::new("Entity_copy"));
-                    let light = self.world.get::<LightComponent>(entity).copied();
-                    let audio = self
-                        .world
-                        .get::<crate::AudioEmitterComponent>(entity)
-                        .cloned();
-                    let mesh = self.world.get::<MeshComponent>(entity).copied();
-                    let mat = self.world.get::<MaterialComponent>(entity).copied();
-                    let mesh_kind = self.world.get::<MeshKind>(entity).copied();
-                    let mut water = self.world.get::<WaterComponent>(entity).copied();
-                    if let Some(component) = water.as_mut() {
-                        if let (Some(renderer), Some(render_ctx)) =
-                            (&mut self.renderer, &self.render_ctx)
-                        {
-                            component.water_id = renderer.allocate_water_body_id();
-                            if let Err(error) =
-                                renderer.ensure_water_body(render_ctx, component.descriptor())
-                            {
-                                warn!("Failed to duplicate water data: {error}");
-                            }
+                if self.selection.is_empty() {
+                    return;
+                }
+                // The whole object, every part (an imported model's root alone is an empty shell), beside its
+                // original: the clipboard's subtree copy, under the original's parent, as one undo step.
+                let mut clipboard =
+                    crate::clipboard::EntityClipboard::duplicate(&self.world, self.selection.as_slice());
+                let (renderer, render_ctx) = (&mut self.renderer, &self.render_ctx);
+                clipboard.for_each_snapshot_mut(|snapshot, root| {
+                    if root {
+                        // Offset the duplicate slightly so it's visible.
+                        if let Some(transform) = snapshot.transform.as_mut() {
+                            transform.translation += glam::Vec3::X;
+                        }
+                        let name = snapshot.name.as_ref().map_or_else(|| "Entity".to_owned(), |n| n.as_str().to_owned());
+                        snapshot.name = Some(Name::new(&format!("{name}_copy")));
+                    }
+                    // Terrains are not duplicated — two entities sharing one terrain_id would draw the same
+                    // terrain twice. Nor is the scene's environment, or what was painted onto the original.
+                    snapshot.environment = false;
+                    snapshot.terrain = None;
+                    snapshot.world_partition = None;
+                    snapshot.ui_canvas = None;
+                    snapshot.voxel_terrain = None;
+                    snapshot.foliage = None;
+                    if let Some(component) = snapshot.water.as_mut()
+                        && let (Some(renderer), Some(render_ctx)) = (renderer.as_mut(), render_ctx.as_ref())
+                    {
+                        component.water_id = renderer.allocate_water_body_id();
+                        if let Err(error) = renderer.ensure_water_body(render_ctx, component.descriptor()) {
+                            warn!("Failed to duplicate water data: {error}");
                         }
                     }
-                    let parent = self.world.get::<Parent>(entity).copied();
-                    let is_particle_emitter =
-                        self.world.get::<crate::ParticleEmitter>(entity).is_some();
-                    // Offset the duplicate slightly so it's visible
-                    let mut dup_transform = transform;
-                    dup_transform.translation += glam::Vec3::new(1.0, 0.0, 0.0);
-                    let snapshot = EntitySnapshot {
-                        reflected: EntitySnapshot::capture(&self.world, entity).reflected,
-                        spline: self.world.get::<crate::SplineComponent>(entity).cloned(),
-                        blockout: self
-                            .world
-                            .get::<crate::blockout::BlockoutComponent>(entity)
-                            .copied(),
-                        prefab: None,
-                        persistent_id: Some(somnium_ecs::PersistentId::mint()),
-                        surface_tags: self
-                            .world
-                            .get::<crate::scatter_scene::SurfaceTagsComponent>(entity)
-                            .cloned(),
-                        transform: Some(dup_transform),
-                        name: Some(name),
-                        light,
-                        audio,
-                        mesh,
-                        mat,
-                        wt: Some(WorldTransform::identity()),
-                        environment: false,
-                        decal: None,
-                        mesh_kind,
-                        is_particle_emitter,
-                        // Terrains are not duplicated — two entities sharing
-                        // one terrain_id would draw the same terrain twice.
-                        terrain: None,
-                        world_partition: None,
-                        ui_canvas: None,
-                        voxel_terrain: None,
-                        foliage: None,
-                        water,
-                        parent,
-                        children: None,
-                    };
-                    let cmd = Box::new(CreateEntityCmd::new(snapshot));
-                    self.undo_stack
-                        .push(cmd, &mut self.world, &mut self.selection.primary);
-                    info!("Duplicated entity {}", entity.index());
-                }
+                });
+                let count = clipboard.root_count();
+                use crate::editor_commands::EditorCommand as _;
+                let mut command = crate::clipboard::PasteEntitiesCmd::new(clipboard, None);
+                command.execute(&mut self.world, &mut self.selection.primary);
+                let roots = command.roots().to_vec();
+                self.undo_stack.push_silent(Box::new(command));
+                self.selection.set_many(roots);
+                self.after_selection_change();
+                self.scene_dirty = true;
+                info!("Duplicated {count} object(s) with their parts");
             }
 
             EditorEvent::LoadScene(path) => self.load_scene_file(&path),
@@ -12608,6 +12863,7 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::PlaySimulation => {
+                self.end_isolation();
                 // Phase 16-D: the authored world is captured on the way in,
                 // once per session. Resuming from Pause must not recapture
                 // it — that would silently make everything a script has
@@ -12768,6 +13024,18 @@ impl<G: GameApp> Engine<G> {
             }
 
             EditorEvent::CloseWindow => {
+                self.ui_wants_exit = true;
+            }
+
+            EditorEvent::Quit { after_save } => {
+                if after_save {
+                    self.save_scene_edits();
+                    if self.scene_dirty {
+                        self.toast("Not saved, so the editor stays open");
+                        return;
+                    }
+                }
+                self.quit_confirmed = true;
                 self.ui_wants_exit = true;
             }
 
@@ -13319,8 +13587,11 @@ fn apply_gizmo_drag(
                     snap.rotate_deg,
                 )
                 .to_radians();
+                // The turn is about a world axis; the authored rotation is in the parent's frame.
+                let turn = glam::Quat::from_axis_angle(axis_dir, delta);
+                let parent = drag.parent_world.to_scale_rotation_translation().1;
                 result.rotation =
-                    glam::Quat::from_axis_angle(axis_dir, delta) * drag.start_transform.rotation;
+                    crate::editor_gizmo::spin_in_parent(parent, turn) * drag.start_transform.rotation;
             }
         }
     }
@@ -14381,5 +14652,7 @@ mod story_host;
 
 #[path = "app_cell_streaming.rs"]
 mod cell_streaming_host;
+#[path = "app_editing.rs"]
+mod editing_host;
 
 include!("app_project_foliage.rs");

@@ -2,9 +2,8 @@
 //!
 //! ## Reference Architecture
 //!
-//! Timothy Lottes, *FXAA 3.11* (NVIDIA, 2011) — the console-quality preset.
-//! The algorithm itself lives in `shaders/fxaa.wgsl`; this file owns the GPU
-//! resources around it.
+//! The method is the published one: Timothy Lottes, "FXAA" (NVIDIA white paper, 2009). `shaders/fxaa.wgsl` was
+//! written here from that description on 11 December 2026; this file owns the GPU resources around it.
 //!
 //! ## Where it sits in the frame
 //!
@@ -32,7 +31,7 @@ struct FxaaParams {
     edge_threshold_min: f32,
 }
 
-/// Default relative contrast to treat a pixel as an edge (FXAA 3.11 "default").
+/// Default relative contrast to treat a pixel as an edge: an eighth of the neighbourhood's brightest luma.
 const EDGE_THRESHOLD: f32 = 0.125;
 /// Default absolute floor, below which pixels are left alone.
 const EDGE_THRESHOLD_MIN: f32 = 0.0312;
@@ -283,3 +282,7 @@ impl FxaaPass {
         rpass.draw(0..3, 0..1);
     }
 }
+
+#[cfg(test)]
+#[path = "fxaa_tests.rs"]
+mod tests;

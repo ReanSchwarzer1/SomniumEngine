@@ -527,3 +527,24 @@ mod material_flag_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod card_normal_tests {
+    /// shading.wgsl leans a card's normal (`MATERIAL_FLAG_FOLIAGE_CARD`) with `n cos + across sin`. That is the normal
+    /// turned about the card's length, which is what the lines it replaced on 11 December 2026 computed in full.
+    #[test]
+    fn a_cards_normal_leans_as_a_turn_about_its_length() {
+        use glam::{Quat, Vec3};
+        let cases = [(Vec3::Y, Vec3::X), (Vec3::new(0.3, 0.9, -0.2), Vec3::new(1.0, 0.2, 0.4)), (Vec3::Z, Vec3::new(-0.5, 2.0, 0.3))];
+        for (normal, tangent) in cases {
+            let n = normal.normalize();
+            for u in [0.0_f32, 0.2, 0.5, 0.77, 1.0] {
+                let lean = ((u - 0.5) * 2.094_395_1).clamp(-1.570_796_3, 1.570_796_3);
+                let across = tangent - n * n.dot(tangent);
+                let short = (n * lean.cos() + across.normalize() * lean.sin()).normalize();
+                let full = Quat::from_axis_angle(n.cross(tangent).normalize(), lean) * n;
+                assert!((short - full).length() < 1e-5, "{normal:?} {tangent:?} {u}: {short:?} against {full:?}");
+            }
+        }
+    }
+}

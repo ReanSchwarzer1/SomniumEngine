@@ -87,6 +87,8 @@ impl ProjectPaths {
             );
         }
         let candidate = self.root.join(relative);
+        // On the disk on purpose: only a folder on the disk can be a junction. A path only a pack holds climbs to
+        // the nearest folder the disk has, the project's own at the furthest, and resolves as it would loose.
         let mut ancestor = candidate.as_path();
         while !ancestor.exists() {
             ancestor = ancestor.parent().ok_or("path has no existing ancestor")?;
@@ -101,7 +103,10 @@ impl ProjectPaths {
     pub fn create_directories(&self) -> Result<(), String> {
         for path in self.declared_paths() {
             let resolved = self.resolve(path)?;
-            std::fs::create_dir_all(resolved).map_err(|e| e.to_string())?;
+            // A folder a packed copy keeps in its packs is not made again, empty, beside them.
+            if !somnium_vfs::is_dir(&resolved) {
+                std::fs::create_dir_all(resolved).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -121,11 +126,9 @@ impl ProjectPaths {
         let Ok(dir) = self.resolve(&self.manifest.scenes) else {
             return Vec::new();
         };
-        let mut scenes: Vec<PathBuf> = std::fs::read_dir(dir)
+        let mut scenes: Vec<PathBuf> = somnium_vfs::read_dir(dir)
             .into_iter()
             .flatten()
-            .flatten()
-            .map(|entry| entry.path())
             .filter(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
