@@ -5199,7 +5199,7 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
             }
         }
 
-        {
+        let exit_from_update = {
             // Computed before the context borrows the world, because the
             // orbit pivot reads the selection's transforms.
             let camera_focus = self.camera_focus_request.take();
@@ -5230,6 +5230,13 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
             ctx.orbit_selection = orbit_selection;
             ctx.orbit_pivot = orbit_pivot;
             self.game.on_update(&mut ctx);
+            ctx.should_exit
+        };
+        // An exit asked for in `on_update` is honoured like one asked for in `on_event` or `on_render`:
+        // a controller is read in the update, so its button on a menu's Quit arrives here.
+        if exit_from_update && self.may_quit() {
+            self.initiate_shutdown(event_loop);
+            return;
         }
         // A game's menu asked for the pointer, or gave it back: capture follows (`UiManager::set_game_cursor_free`).
         if self.ui_manager.as_mut().is_some_and(|ui| ui.take_game_cursor_changed()) {
