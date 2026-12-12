@@ -2575,6 +2575,10 @@ impl SomniumRenderer {
                 let alloc = self
                     .geometry
                     .upload_prepared(&ctx.queue, &mesh.vertices, &mesh.indices, 0, prepared);
+                // A freed skinned copy's bottom level, still kept under this offset until the next render's cleanup
+                // (`rt_posed`), would make `register_mesh` keep it and that cleanup then drop it: the mesh had no
+                // traced shadow for the level (release101 REVIEW_MEMORY_2.md, A7). Drop it first.
+                if self.rt_posed.remove(&alloc.vertex_offset) { self.raytrace_pass.unregister_mesh(alloc.vertex_offset); }
                 // Phase 24J: a BLAS describes geometry in object space, so it
                 // is built once here and then referenced by however many
                 // instances place it in the world.
