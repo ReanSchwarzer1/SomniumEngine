@@ -180,6 +180,14 @@ pub const DRAW_COUNT_FEATURES: wgpu::Features = wgpu::Features::MULTI_DRAW_INDIR
 /// without it must still start.
 pub const RAY_TRACING_FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
 
+/// The backends opened when nobody asks for one: only those this engine can run on.
+///
+/// wgpu's own default opens every backend it was built with, and just opening one loads its driver. On a
+/// laptop with an RTX 5070 Ti and AMD integrated graphics, opening OpenGL loaded `atio6axx.dll`, which
+/// crashed the game before its first frame (The Somnus Fracture 1.0.3.2, 23 Dec 2026). The precompiled
+/// shaders carry SPIR-V only, so neither OpenGL nor DX12 could have drawn anything anyway.
+const DEFAULT_BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::METAL);
+
 /// Backends this build will consider, from `SOMNIUM_BACKEND` (or wgpu's own
 /// `WGPU_BACKEND`).
 ///
@@ -204,8 +212,7 @@ pub const RAY_TRACING_FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RA
 /// Kept regardless, because a renderer that cannot be asked to try another
 /// backend cannot answer that question next time either.
 ///
-/// `None` leaves wgpu's own default untouched, so an unset variable is exactly
-/// the behaviour this engine had before the selector existed.
+/// `None` means [`DEFAULT_BACKENDS`].
 fn requested_backends() -> Option<wgpu::Backends> {
     let raw = std::env::var("SOMNIUM_BACKEND")
         .or_else(|_| std::env::var("WGPU_BACKEND"))
@@ -411,6 +418,7 @@ impl RenderContext {
         if budget > 0 {
             descriptor.memory_budget_thresholds.for_resource_creation = Some(budget);
         }
+        descriptor.backends = DEFAULT_BACKENDS;
         if let Some(backends) = requested_backends() {
             info!(?backends, "Backend selection overridden by the environment");
             descriptor.backends = backends;
@@ -861,6 +869,13 @@ mod tests {
         // Fails open. A version we cannot read must not resurrect the blanket
         // ban; `SOMNIUM_NO_RAY_QUERY=1` is the recovery for that case.
         assert!(ray_query_compiler_is_safe(vk, 0x10de, "", ""));
+    }
+
+    /// A driver this engine cannot use must not be loaded: AMD's OpenGL one crashed the game at start.
+    #[test]
+    fn the_default_never_opens_opengl_or_dx12() {
+        assert!(super::DEFAULT_BACKENDS.contains(wgpu::Backends::VULKAN));
+        assert!(!super::DEFAULT_BACKENDS.intersects(wgpu::Backends::GL | wgpu::Backends::DX12));
     }
 
     /// The escape hatch the guard above needs to not be permanent.
